@@ -1,9 +1,11 @@
+import pg from 'pg';
 import { IInternalDatabasePort } from '../../application/ports/internal-services.port.js';
 import { McpCallResult, McpToolSpec } from '../../application/ports/mcp-client.port.js';
 import { IMcpProviderAdapter, ProviderExecutionContext } from '../../application/ports/provider-adapter.port.js';
 import { McpProvider } from '../../domain/entities/mcp-provider.entity.js';
 import { SqlSafetyValidator } from '../../domain/value-objects/sql-safety.js';
 import { dbPool } from '../../shared/infrastructure/database/connection-pool.js';
+import { isProductionEnv } from '../../shared/infrastructure/config/secrets.config.js';
 
 export function getAllowedInternalSchemas(): string[] {
   const raw =
@@ -17,26 +19,79 @@ export function getAllowedInternalSchemas(): string[] {
 
 const SENSITIVE_TABLES_PATTERN = /\b(?:iam\b|users\b|credentials\b|passwords\b|tokens\b|sessions\b|api_keys\b)/i;
 
+let readOnlyPool: pg.Pool | null = null;
+
+function getReadOnlyPool(): pg.Pool | null {
+  if (!process.env.MCP_DB_USER) {
+    return null;
+  }
+  if (!readOnlyPool) {
+    const sslEnabled = (process.env.MCP_DB_SSL || process.env.DB_SSL) === 'true';
+    readOnlyPool = new pg.Pool({
+      host: process.env.MCP_DB_HOST || process.env.DB_HOST || 'localhost',
+      port: parseInt(process.env.MCP_DB_PORT || process.env.DB_PORT || '5432', 10),
+      database: process.env.MCP_DB_NAME || process.env.DB_NAME || 'microservices_db',
+      user: process.env.MCP_DB_USER,
+      password: process.env.MCP_DB_PASSWORD || process.env.DB_PASSWORD || 'postgres',
+      max: parseInt(process.env.MCP_DB_POOL_MAX || '4', 10),
+      idleTimeoutMillis: 15000,
+      connectionTimeoutMillis: 5000,
+      statement_timeout: 5000,
+      ssl: sslEnabled
+        ? { rejectUnauthorized: isProductionEnv() && process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false' }
+        : false
+    });
+  }
+  return readOnlyPool;
+}
+
+async function withMcpTenantReadOnly<T>(
+  tenantId: string,
+  fn: (client: pg.PoolClient) => Promise<T>
+): Promise<T> {
+  const dedicatedPool = getReadOnlyPool();
+  if (!dedicatedPool) {
+    return dbPool.withTenantContext(tenantId || 'default', fn, { readOnly: true, statementTimeoutMs: 5000 });
+  }
+  const client = await dedicatedPool.connect();
+  try {
+    await client.query('BEGIN READ ONLY');
+    await client.query('SET LOCAL statement_timeout = 5000');
+    await client.query(`SELECT set_config('app.system_bypass', 'false', true)`);
+    await client.query(`SELECT set_config('app.current_tenant_id', $1, true)`, [tenantId || 'default']);
+    const res = await fn(client);
+    await client.query('COMMIT');
+    return res;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 export class PostgresInternalDatabaseGateway implements IInternalDatabasePort {
-  async listTables(_tenantId: string, schema?: string): Promise<Array<{ schema: string; table: string; type: string }>> {
+  async listTables(tenantId: string, schema?: string): Promise<Array<{ schema: string; table: string; type: string }>> {
     const allowed = getAllowedInternalSchemas();
     const targetSchemas = schema ? [schema.toLowerCase()].filter(s => allowed.includes(s)) : allowed;
     if (targetSchemas.length === 0) {
       throw new Error(`Requested schema '${schema}' is not in MCP_INTERNAL_DB_ALLOWED_SCHEMAS`);
     }
 
-    const res = await dbPool.query(
-      `SELECT table_schema, table_name, table_type
-       FROM information_schema.tables
-       WHERE table_schema = ANY($1::text[])
-       ORDER BY table_schema, table_name`,
-      [targetSchemas]
-    );
-    return res.rows.map(r => ({
-      schema: r.table_schema,
-      table: r.table_name,
-      type: r.table_type
-    }));
+    return withMcpTenantReadOnly(tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT table_schema, table_name, table_type
+         FROM information_schema.tables
+         WHERE table_schema = ANY($1::text[])
+         ORDER BY table_schema, table_name`,
+        [targetSchemas]
+      );
+      return res.rows.map(r => ({
+        schema: r.table_schema,
+        table: r.table_name,
+        type: r.table_type
+      }));
+    });
   }
 
   async describeTable(
@@ -48,18 +103,20 @@ export class PostgresInternalDatabaseGateway implements IInternalDatabasePort {
       throw new Error(`Schema '${schema}' is not in MCP_INTERNAL_DB_ALLOWED_SCHEMAS`);
     }
 
-    const res = await dbPool.query(
-      `SELECT column_name, data_type, is_nullable
-       FROM information_schema.columns
-       WHERE table_schema = $1 AND table_name = $2
-       ORDER BY ordinal_position`,
-      [schema.toLowerCase(), table]
-    );
-    return res.rows.map(r => ({
-      column: r.column_name,
-      dataType: r.data_type,
-      nullable: r.is_nullable === 'YES'
-    }));
+    return withMcpTenantReadOnly('default', async (client) => {
+      const res = await client.query(
+        `SELECT column_name, data_type, is_nullable
+         FROM information_schema.columns
+         WHERE table_schema = $1 AND table_name = $2
+         ORDER BY ordinal_position`,
+        [schema.toLowerCase(), table]
+      );
+      return res.rows.map(r => ({
+        column: r.column_name,
+        dataType: r.data_type,
+        nullable: r.is_nullable === 'YES'
+      }));
+    });
   }
 
   async executeReadOnlyQuery(
@@ -81,19 +138,15 @@ export class PostgresInternalDatabaseGateway implements IInternalDatabasePort {
     }
 
     const executedSql = validation.sanitizedSql;
-    return dbPool.withTenantContext(
-      tenantId,
-      async client => {
-        const result = await client.query(executedSql, params);
-        return {
-          rows: result.rows,
-          rowCount: result.rowCount || result.rows.length,
-          fields: result.fields.map(f => f.name),
-          executedSql
-        };
-      },
-      { readOnly: true, statementTimeoutMs: 5000 }
-    );
+    return withMcpTenantReadOnly(tenantId, async client => {
+      const result = await client.query(executedSql, params);
+      return {
+        rows: result.rows,
+        rowCount: result.rowCount || result.rows.length,
+        fields: result.fields.map(f => f.name),
+        executedSql
+      };
+    });
   }
 }
 

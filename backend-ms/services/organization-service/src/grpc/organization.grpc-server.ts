@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import * as grpc from '@grpc/grpc-js';
 import * as protoLoader from '@grpc/proto-loader';
 import path from 'path';
@@ -14,31 +13,13 @@ import {
   DeleteOrganizationUseCase
 } from '../application/use-cases/organization.use-cases.js';
 import { logger } from '../shared/infrastructure/logger.js';
+import { verifyGrpcAuth, withGrpcAuth } from '../shared/infrastructure/grpc-auth.interceptor.js';
 import { invokeExpressApp } from './express-grpc-bridge.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-function safeCompare(a?: string | null, b?: string | null): boolean {
-  if (!a || !b) return false;
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-export function verifyGrpcAuth(call: any): boolean {
-  const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
-  const metadataSecret = call.metadata?.get?.('x-internal-secret')?.[0];
-  if (metadataSecret && safeCompare(metadataSecret, internalSecret)) {
-    return true;
-  }
-  const reqSecret = call.request?.headers?.['x-internal-secret'];
-  if (reqSecret && safeCompare(reqSecret, internalSecret)) {
-    return true;
-  }
-  return false;
-}
+export { verifyGrpcAuth };
 
 export function startOrganizationGrpcServer(
   orgRepo: IOrganizationRepository,
@@ -66,7 +47,7 @@ export function startOrganizationGrpcServer(
   const updateUseCase = new UpdateOrganizationUseCase(orgRepo);
   const deleteUseCase = new DeleteOrganizationUseCase(orgRepo, memberRepo);
 
-  server.addService(orgProto.OrganizationService.service, {
+  server.addService(orgProto.OrganizationService.service, withGrpcAuth({
     GetOrganizationById: async (call: any, callback: any) => {
       const requestId = `grpc-org-${Date.now()}`;
       try {
@@ -440,7 +421,7 @@ export function startOrganizationGrpcServer(
         });
       }
     }
-  });
+  }, { publicMethods: ['HealthCheck'] }));
 
   server.bindAsync(
     `0.0.0.0:${port}`,

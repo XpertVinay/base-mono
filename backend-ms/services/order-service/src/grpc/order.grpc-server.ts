@@ -10,6 +10,7 @@ import {
   ListMyOrdersQuery
 } from '../application/commands/order.commands.js';
 import { logger } from '../shared/infrastructure/logger.js';
+import { withGrpcAuth } from '../shared/infrastructure/grpc-auth.interceptor.js';
 import { invokeExpressApp } from './express-grpc-bridge.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -39,7 +40,7 @@ export function startOrderGrpcServer(
 
   const server = new grpc.Server();
 
-  server.addService(orderProto.OrderService.service, {
+  server.addService(orderProto.OrderService.service, withGrpcAuth({
     CreateOrder: async (call: any, callback: any) => {
       const requestId = `grpc-order-${Date.now()}`;
       try {
@@ -232,7 +233,7 @@ export function startOrderGrpcServer(
         });
       }
     }
-  });
+  }, { publicMethods: ['HealthCheck'] }));
 
   server.bindAsync(
     `0.0.0.0:${port}`,

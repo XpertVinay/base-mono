@@ -18,14 +18,20 @@ export function createOrderRouter(controller: OrderController): Router {
   router.patch('/:id/status', requireAuth, requireRole(['ADMIN', 'SUPPORT']), controller.updateStatus);
   router.delete('/:id', requireAuth, requireRole(['ADMIN']), controller.deleteOrder);
 
-  // Explicit backoffice path aliases
-  router.get('/backoffice/orders', requireAuth, requireRole(['ADMIN', 'SUPPORT']), controller.listAll);
-  router.post('/backoffice/orders', requireAuth, requireRole(['ADMIN']), controller.create);
-  router.get('/backoffice/orders/:id', requireAuth, requireRole(['ADMIN', 'SUPPORT']), controller.getById);
-  router.put('/backoffice/orders/:id', requireAuth, requireRole(['ADMIN']), controller.updateOrder);
-  router.patch('/backoffice/orders/:id', requireAuth, requireRole(['ADMIN']), controller.updateOrder);
-  router.patch('/backoffice/orders/:id/status', requireAuth, requireRole(['ADMIN', 'SUPPORT']), controller.updateStatus);
-  router.delete('/backoffice/orders/:id', requireAuth, requireRole(['ADMIN']), controller.deleteOrder);
+  return router;
+}
+
+export function createBackofficeOrderRouter(controller: OrderController): Router {
+  const router = Router();
+
+  router.get('/', requireAuth, requireRole(['ADMIN', 'SUPPORT']), controller.listAll);
+  router.post('/', requireAuth, requireRole(['ADMIN']), controller.create);
+  router.get('/:id', requireAuth, requireRole(['ADMIN', 'SUPPORT']), controller.getById);
+  router.post('/:id/cancel', requireAuth, requireRole(['ADMIN', 'SUPPORT']), controller.cancel);
+  router.put('/:id', requireAuth, requireRole(['ADMIN']), controller.updateOrder);
+  router.patch('/:id', requireAuth, requireRole(['ADMIN']), controller.updateOrder);
+  router.patch('/:id/status', requireAuth, requireRole(['ADMIN', 'SUPPORT']), controller.updateStatus);
+  router.delete('/:id', requireAuth, requireRole(['ADMIN']), controller.deleteOrder);
 
   return router;
 }

@@ -6,6 +6,7 @@ import type { Express } from 'express';
 import { IInventoryRepository } from '../domain/repositories/inventory-repository.interface.js';
 import { InventoryItem } from '../domain/entities/inventory.entity.js';
 import { logger } from '../shared/infrastructure/logger.js';
+import { withGrpcAuth } from '../shared/infrastructure/grpc-auth.interceptor.js';
 import { invokeExpressApp } from './express-grpc-bridge.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -30,7 +31,7 @@ export function startInventoryGrpcServer(
 
   const server = new grpc.Server();
 
-  server.addService(inventoryProto.InventoryService.service, {
+  server.addService(inventoryProto.InventoryService.service, withGrpcAuth({
     CheckStock: async (call: any, callback: any) => {
       const requestId = `grpc-inv-${Date.now()}`;
       try {
@@ -133,6 +134,102 @@ export function startInventoryGrpcServer(
       }
     },
 
+    ReleaseStock: async (call: any, callback: any) => {
+      const requestId = `grpc-inv-${Date.now()}`;
+      try {
+        const { productId, quantity, orderId } = call.request;
+        const tenantId = call.metadata?.get('x-tenant-id')?.[0]?.toString() || call.request?.tenantId || 'default';
+        const released = await repo.releaseAtomic(productId, quantity, tenantId);
+
+        callback(null, {
+          status: Boolean(released),
+          message: released ? 'Stock released successfully' : `No reserved stock found for ${productId}`,
+          errors: released ? [] : [{ code: 'NOT_FOUND', message: `Unable to release ${productId}`, field: 'productId' }],
+          meta_data: {
+            request_id: requestId,
+            timestamp: new Date().toISOString(),
+            debug_data: { service: 'inventory-service', rpc: 'ReleaseStock' },
+            further_steps: []
+          },
+          data: released ? { productId, reservedQuantity: released.reservedQuantity, orderId: orderId || '' } : null,
+          success: Boolean(released)
+        });
+      } catch (err: any) {
+        callback({ code: grpc.status.INTERNAL, message: err.message });
+      }
+    },
+
+    ReserveItems: async (call: any, callback: any) => {
+      const requestId = `grpc-inv-${Date.now()}`;
+      try {
+        const { orderId, items } = call.request || {};
+        const tenantId = call.metadata?.get('x-tenant-id')?.[0]?.toString() || 'default';
+        const list = Array.isArray(items) ? items : [];
+        let ok = true;
+        if (repo.reserveBatchAtomic) {
+          ok = await repo.reserveBatchAtomic(list, tenantId);
+        } else {
+          const reserved: Array<{ productId: string; quantity: number }> = [];
+          for (const item of list) {
+            const res = await repo.reserveAtomic(item.productId, item.quantity, tenantId);
+            if (!res) {
+              ok = false;
+              for (const r of reserved) {
+                await repo.releaseAtomic(r.productId, r.quantity, tenantId).catch(() => {});
+              }
+              break;
+            }
+            reserved.push({ productId: item.productId, quantity: item.quantity });
+          }
+        }
+
+        callback(null, {
+          status: ok,
+          message: ok ? `Reserved ${list.length} item(s) for order ${orderId || ''}` : 'Insufficient stock for one or more order items',
+          errors: ok ? [] : [{ code: 'STOCK_DEPLETED', message: 'Insufficient stock for one or more order items' }],
+          meta_data: {
+            request_id: requestId,
+            timestamp: new Date().toISOString(),
+            debug_data: { service: 'inventory-service', rpc: 'ReserveItems' },
+            further_steps: []
+          },
+          success: ok
+        });
+      } catch (err: any) {
+        callback({ code: grpc.status.INTERNAL, message: err.message });
+      }
+    },
+
+    ReleaseItems: async (call: any, callback: any) => {
+      const requestId = `grpc-inv-${Date.now()}`;
+      try {
+        const { orderId, items } = call.request || {};
+        const tenantId = call.metadata?.get('x-tenant-id')?.[0]?.toString() || 'default';
+        const list = Array.isArray(items) ? items : [];
+        if (repo.releaseBatchAtomic) {
+          await repo.releaseBatchAtomic(list, tenantId);
+        } else {
+          for (const item of list) {
+            await repo.releaseAtomic(item.productId, item.quantity, tenantId);
+          }
+        }
+        callback(null, {
+          status: true,
+          message: `Released ${list.length} item(s) for order ${orderId || ''}`,
+          errors: [],
+          meta_data: {
+            request_id: requestId,
+            timestamp: new Date().toISOString(),
+            debug_data: { service: 'inventory-service', rpc: 'ReleaseItems' },
+            further_steps: []
+          },
+          success: true
+        });
+      } catch (err: any) {
+        callback({ code: grpc.status.INTERNAL, message: err.message });
+      }
+    },
+
     GetStock: async (call: any, callback: any) => {
       const requestId = `grpc-inv-${Date.now()}`;
       try {
@@ -170,7 +267,9 @@ export function startInventoryGrpcServer(
             availableQuantity: item.availableQuantity,
             reservedQuantity: item.reservedQuantity,
             totalQuantity: item.totalQuantity,
-            updatedAt: item.updatedAt.toISOString()
+            updatedAt: item.updatedAt.toISOString(),
+            unitPrice: item.unitPrice,
+            name: item.name || item.sku
           }
         });
       } catch (err: any) {
@@ -214,7 +313,9 @@ export function startInventoryGrpcServer(
             availableQuantity: item.availableQuantity,
             reservedQuantity: item.reservedQuantity,
             totalQuantity: item.totalQuantity,
-            updatedAt: item.updatedAt.toISOString()
+            updatedAt: item.updatedAt.toISOString(),
+            unitPrice: item.unitPrice,
+            name: item.name || item.sku
           }
         });
       } catch (err: any) {
@@ -249,7 +350,7 @@ export function startInventoryGrpcServer(
         });
       }
     }
-  });
+  }, { publicMethods: ['HealthCheck'] }));
 
   server.bindAsync(
     `0.0.0.0:${port}`,

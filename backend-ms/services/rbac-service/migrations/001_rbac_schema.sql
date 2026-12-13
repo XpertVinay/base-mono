@@ -108,7 +108,9 @@ VALUES
     ('perm_doc_01', 'document:upload', 'document', 'Upload compliance and property documents', TRUE),
     ('perm_doc_02', 'document:read', 'document', 'Read and download stored documents', TRUE),
     ('perm_doc_03', 'document:verify_legal', 'document', 'Perform legal compliance verification', TRUE),
-    ('perm_doc_04', 'document:reject', 'document', 'Reject invalid documents', TRUE)
+    ('perm_doc_04', 'document:reject', 'document', 'Reject invalid documents', TRUE),
+    ('perm_aud_01', 'audit:read', 'audit', 'Read immutable audit logs', TRUE),
+    ('perm_ord_01', 'orders:read', 'orders', 'Read customer and backoffice orders', TRUE)
 ON CONFLICT (name) DO NOTHING;
 
 -- ==========================================================

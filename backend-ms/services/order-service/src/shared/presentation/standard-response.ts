@@ -43,11 +43,12 @@ export class ApiResponse {
   ): void {
     const statusCode = options.statusCode || 200;
     const req = options.req;
-    const requestId = options.meta?.requestId 
-      || (req as any)?.context?.correlationId 
-      || (req as any)?.headers?.['x-request-id']
-      || (req as any)?.headers?.['x-correlation-id']
-      || `req-${Date.now()}`;
+    const requestId =
+      options.meta?.requestId ||
+      (req as any)?.context?.correlationId ||
+      (req as any)?.headers?.['x-request-id'] ||
+      (req as any)?.headers?.['x-correlation-id'] ||
+      `req-${Date.now()}`;
 
     const isDev = process.env.NODE_ENV !== 'production';
 
@@ -61,13 +62,15 @@ export class ApiResponse {
         timestamp: new Date().toISOString(),
         pagination: options.meta?.pagination ?? null,
         further_steps: options.meta?.further_steps ?? null,
-        ...(isDev ? {
-          debug: {
-            service: process.env.SERVICE_NAME || 'order-service',
-            env: process.env.NODE_ENV || 'development',
-            ...(options.meta?.debug || {})
-          }
-        } : {})
+        ...(isDev
+          ? {
+              debug: {
+                service: process.env.SERVICE_NAME || 'microservice',
+                env: process.env.NODE_ENV || 'development',
+                ...(options.meta?.debug || {})
+              }
+            }
+          : {})
       }
     };
 
@@ -86,11 +89,12 @@ export class ApiResponse {
   ): void {
     const statusCode = options.statusCode || 400;
     const req = options.req;
-    const requestId = options.meta?.requestId 
-      || (req as any)?.context?.correlationId 
-      || (req as any)?.headers?.['x-request-id']
-      || (req as any)?.headers?.['x-correlation-id']
-      || `req-${Date.now()}`;
+    const requestId =
+      options.meta?.requestId ||
+      (req as any)?.context?.correlationId ||
+      (req as any)?.headers?.['x-request-id'] ||
+      (req as any)?.headers?.['x-correlation-id'] ||
+      `req-${Date.now()}`;
 
     const isDev = process.env.NODE_ENV !== 'production';
 
@@ -104,13 +108,15 @@ export class ApiResponse {
         timestamp: new Date().toISOString(),
         pagination: options.meta?.pagination ?? null,
         further_steps: options.meta?.further_steps ?? null,
-        ...(isDev ? {
-          debug: {
-            service: process.env.SERVICE_NAME || 'order-service',
-            env: process.env.NODE_ENV || 'development',
-            ...(options.meta?.debug || {})
-          }
-        } : {})
+        ...(isDev
+          ? {
+              debug: {
+                service: process.env.SERVICE_NAME || 'microservice',
+                env: process.env.NODE_ENV || 'development',
+                ...(options.meta?.debug || {})
+              }
+            }
+          : {})
       }
     };
 

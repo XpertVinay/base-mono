@@ -14,4 +14,4 @@ VALUES
   ('MULTI_TENANCY_ENABLED', 'true', 'Toggle configurable multi-tenancy across microservices'),
   ('MULTI_TENANCY_MODE', 'optional', 'Multi-tenancy enforcement mode: disabled, optional, strict'),
   ('DEFAULT_TENANT_ID', 'default', 'Fallback tenant identifier when multi-tenancy mode is optional or disabled')
-ON CONFLICT (key) DO NOTHING;
+ON CONFLICT DO NOTHING;

@@ -13,6 +13,7 @@ import {
   OrchestrateToolsUseCase
 } from '../application/use-cases/mcp-tool-execution.use-cases.js';
 import { logger } from '../shared/infrastructure/logger.js';
+import { withGrpcAuth } from '../shared/infrastructure/grpc-auth.interceptor.js';
 import { invokeExpressApp } from './express-grpc-bridge.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -45,7 +46,7 @@ export function startAiGrpcServer(
 
   const server = new grpc.Server();
 
-  server.addService(aiProto.AIService.service, {
+  server.addService(aiProto.AIService.service, withGrpcAuth({
     ListProviders: async (call: any, callback: any) => {
       const requestId = `grpc-ai-${Date.now()}`;
       try {
@@ -268,7 +269,7 @@ export function startAiGrpcServer(
         });
       }
     }
-  });
+  }, { publicMethods: ['HealthCheck'] }));
 
   server.bindAsync(
     `0.0.0.0:${port}`,

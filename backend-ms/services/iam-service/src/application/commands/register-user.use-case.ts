@@ -1,9 +1,11 @@
+import crypto from 'node:crypto';
 import { UseCase } from '../../shared/application/use-case.interface.js';
 import { Result } from '../../shared/domain/result.js';
 import { IUserRepository } from '../../domain/repositories/user-repository.interface.js';
 import { User } from '../../domain/entities/user.entity.js';
 import { PasswordVO } from '../../domain/value-objects/password.vo.js';
 import { rabbitmq } from '../../shared/infrastructure/messaging/rabbitmq.service.js';
+import { recordOutboxEventStandalone } from '../../shared/infrastructure/messaging/outbox-publisher.js';
 import { UserDto } from '../../shared/contracts/index.js';
 import { TenantResolverService } from '../services/tenant-resolver.service.js';
 
@@ -58,7 +60,7 @@ export class RegisterUserUseCase implements UseCase<RegisterUserCommand, UserDto
 
     await this.userRepo.save(user);
 
-    await rabbitmq.publish('iam.user_registered', {
+    const regEvent = {
       id: crypto.randomUUID(),
       eventName: 'iam.user_registered',
       aggregateId: user.id,
@@ -74,7 +76,21 @@ export class RegisterUserUseCase implements UseCase<RegisterUserCommand, UserDto
         authMethod: user.authMethod
       },
       version: 1
-    });
+    };
+
+    if (this.userRepo.constructor?.name === 'PostgresUserRepository') {
+      await recordOutboxEventStandalone('iam', {
+        id: regEvent.id,
+        tenantId: tenant.id,
+        aggregateId: user.id,
+        routingKey: regEvent.eventName,
+        eventName: regEvent.eventName,
+        payload: regEvent.payload,
+        version: 1
+      }).catch(() => {});
+    } else {
+      await rabbitmq.publish(regEvent.eventName, regEvent);
+    }
 
     return Result.ok({
       id: user.id,

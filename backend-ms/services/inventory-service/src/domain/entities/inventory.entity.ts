@@ -3,6 +3,8 @@ import { Entity } from '../../shared/domain/entity.js';
 export interface InventoryProps {
   tenantId?: string;
   sku: string;
+  name?: string;
+  unitPrice?: number;
   availableQuantity: number;
   reservedQuantity: number;
   totalQuantity: number;
@@ -19,6 +21,7 @@ export class InventoryItem extends Entity<InventoryProps> {
       {
         ...props,
         tenantId: props.tenantId || 'default',
+        unitPrice: props.unitPrice !== undefined ? Number(props.unitPrice) : 0,
         updatedAt: props.updatedAt || new Date()
       },
       productId
@@ -28,6 +31,8 @@ export class InventoryItem extends Entity<InventoryProps> {
   get productId(): string { return this._id; }
   get tenantId(): string { return this.props.tenantId || 'default'; }
   get sku(): string { return this.props.sku; }
+  get name(): string | undefined { return this.props.name; }
+  get unitPrice(): number { return this.props.unitPrice ?? 0; }
   get availableQuantity(): number { return this.props.availableQuantity; }
   get reservedQuantity(): number { return this.props.reservedQuantity; }
   get totalQuantity(): number { return this.props.totalQuantity; }
@@ -58,11 +63,15 @@ export class InventoryItem extends Entity<InventoryProps> {
 
   public updateDetails(props: {
     sku?: string;
+    name?: string;
+    unitPrice?: number;
     availableQuantity?: number;
     totalQuantity?: number;
     reservedQuantity?: number;
   }): void {
     if (props.sku !== undefined) this.props.sku = props.sku;
+    if (props.name !== undefined) this.props.name = props.name;
+    if (props.unitPrice !== undefined) this.props.unitPrice = props.unitPrice;
     if (props.availableQuantity !== undefined) this.props.availableQuantity = props.availableQuantity;
     if (props.totalQuantity !== undefined) this.props.totalQuantity = props.totalQuantity;
     if (props.reservedQuantity !== undefined) this.props.reservedQuantity = props.reservedQuantity;

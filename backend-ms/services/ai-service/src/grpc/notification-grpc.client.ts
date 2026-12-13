@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { INotificationGatewayPort, SendNotificationPayload } from '../application/ports/internal-services.port.js';
 import { NotificationDto } from '../shared/contracts/index.js';
+import { getInternalServiceSecret } from '../shared/infrastructure/config/secrets.config.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,7 +36,7 @@ export class NotificationGrpcClient implements INotificationGatewayPort {
   async send(payload: SendNotificationPayload): Promise<NotificationDto> {
     const deadline = new Date(Date.now() + this.timeoutMs);
     const metadata = new grpc.Metadata();
-    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+    const internalSecret = getInternalServiceSecret();
     metadata.set('x-internal-secret', internalSecret);
     if (payload.tenantId) {
       metadata.set('x-tenant-id', payload.tenantId);
@@ -56,7 +57,7 @@ export class NotificationGrpcClient implements INotificationGatewayPort {
   async list(limit: number = 20, tenantId?: string): Promise<NotificationDto[]> {
     const deadline = new Date(Date.now() + this.timeoutMs);
     const metadata = new grpc.Metadata();
-    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+    const internalSecret = getInternalServiceSecret();
     metadata.set('x-internal-secret', internalSecret);
     if (tenantId) {
       metadata.set('x-tenant-id', tenantId);

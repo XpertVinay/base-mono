@@ -3,6 +3,12 @@ import helmet from 'helmet';
 import cors from 'cors';
 import compression from 'compression';
 import { correlationIdMiddleware } from './shared/presentation/request-context.js';
+import {
+  createReadinessHandler,
+  createTracingMiddleware
+} from './shared/infrastructure/telemetry.js';
+import { dbPool } from './shared/infrastructure/database/connection-pool.js';
+import { rabbitmq } from './shared/infrastructure/messaging/rabbitmq.service.js';
 import { tenantContextMiddleware } from './shared/presentation/tenant.middleware.js';
 import { rateLimiter } from './shared/presentation/rate-limiter.middleware.js';
 import { createServiceMetrics } from './shared/presentation/metrics.middleware.js';
@@ -93,6 +99,7 @@ export function createApp(options: CreateAiAppOptions = {}): {
   app.get('/metrics', metrics.metricsHandler());
   app.use(express.json({ limit: '2mb' }));
   app.use(correlationIdMiddleware);
+  app.use(createTracingMiddleware('ai-service'));
   app.use(tenantContextMiddleware());
   app.use(rateLimiter());
 
@@ -173,8 +180,14 @@ export function createApp(options: CreateAiAppOptions = {}): {
       adapters: adapterRegistry.listAdapterIds(),
       timestamp: new Date().toISOString()
     });
+  const readinessHandler = createReadinessHandler({
+    serviceName: 'ai-service',
+    checkDb: () => dbPool.checkHealth(),
+    checkBroker: () => rabbitmq.isConnected()
+  });
 
-  app.get(['/health', '/ready', '/live', '/api/v1/ai/health', '/api/ai/health'], healthHandler);
+  app.get(['/ready', '/health/ready'], readinessHandler);
+  app.get(['/health', '/live', '/health/live', '/api/v1/ai/health', '/api/ai/health'], healthHandler);
 
   // Canonical Back-Office Routes (Feature F12)
   app.use('/api/v1/backoffice/ai', router);

@@ -142,6 +142,8 @@ describe('Cluster A Security Fixes: Config Service (V5, V6, V11)', () => {
   const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
 
   beforeEach(async () => {
+    process.env.DATA_ENCRYPTION_KEY =
+      process.env.DATA_ENCRYPTION_KEY || 'test-config-encryption-key-32-chars!!';
     repo = new InMemoryConfigRepo();
     const created = createApp(repo);
     app = created.app;

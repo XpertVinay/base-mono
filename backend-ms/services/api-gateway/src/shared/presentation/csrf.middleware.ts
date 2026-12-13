@@ -1,11 +1,12 @@
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
+import { getCsrfSecret as resolveCsrfSecret } from '../infrastructure/config/secrets.config.js';
 
 /**
  * Retrieves the cryptographic secret used for signing and verifying CSRF tokens.
  */
 export function getCsrfSecret(): string {
-  return process.env.CSRF_SECRET || process.env.JWT_SECRET || 'dev-csrf-secret';
+  return resolveCsrfSecret();
 }
 
 /**

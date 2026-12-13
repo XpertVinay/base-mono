@@ -10,7 +10,29 @@ import {
   OrganizationMemberAddedEvent,
   OrganizationMemberRemovedEvent
 } from '../../domain/events/organization.events.js';
-import { rabbitmq } from '../../shared/infrastructure/messaging/rabbitmq.service.js';
+import { rabbitmq, DomainIntegrationEvent } from '../../shared/infrastructure/messaging/rabbitmq.service.js';
+import { recordOutboxEventStandalone } from '../../shared/infrastructure/messaging/outbox-publisher.js';
+
+async function emitOrganizationEvent(
+  repo: object,
+  routingKey: string,
+  integrationEvent: DomainIntegrationEvent
+): Promise<void> {
+  const repoName = (repo as { constructor?: { name?: string } }).constructor?.name;
+  if (repoName === 'PostgresOrganizationRepository' || repoName === 'PostgresOrganizationMemberRepository') {
+    await recordOutboxEventStandalone('organizations', {
+      id: integrationEvent.id,
+      tenantId: integrationEvent.tenantId || 'default',
+      aggregateId: integrationEvent.aggregateId,
+      routingKey,
+      eventName: integrationEvent.eventName,
+      payload: integrationEvent.payload,
+      version: integrationEvent.version
+    }).catch(() => {});
+    return;
+  }
+  await rabbitmq.publish(routingKey, integrationEvent);
+}
 import { Result } from '../../shared/domain/result.js';
 import {
   MemberRole,
@@ -97,7 +119,7 @@ export class CreateOrganizationUseCase {
 
       const orgDto = organization.toDto();
       const event = new OrganizationCreatedEvent(orgDto, input.correlationId);
-      await rabbitmq.publish('organization.created', event.toIntegrationEvent());
+      await emitOrganizationEvent(this.orgRepo, 'organization.created', event.toIntegrationEvent());
 
       return Result.ok(orgDto);
     } catch (err: any) {
@@ -205,7 +227,7 @@ export class UpdateOrganizationUseCase {
 
       const orgDto = organization.toDto();
       const event = new OrganizationUpdatedEvent(orgDto, input, input.correlationId);
-      await rabbitmq.publish('organization.updated', event.toIntegrationEvent());
+      await emitOrganizationEvent(this.orgRepo, 'organization.updated', event.toIntegrationEvent());
 
       return Result.ok(orgDto);
     } catch (err: any) {
@@ -233,7 +255,7 @@ export class UpdateOrganizationStatusUseCase {
       await this.orgRepo.save(organization);
 
       const event = new OrganizationStatusChangedEvent(organization.id, oldStatus, params.status, params.correlationId);
-      await rabbitmq.publish('organization.status_changed', event.toIntegrationEvent());
+      await emitOrganizationEvent(this.orgRepo, 'organization.status_changed', event.toIntegrationEvent());
 
       return Result.ok(organization.toDto());
     } catch (err: any) {
@@ -264,7 +286,7 @@ export class DeleteOrganizationUseCase {
 
       if (deleted) {
         const event = new OrganizationDeletedEvent(organization.id, organization.slug, correlationId);
-        await rabbitmq.publish('organization.deleted', event.toIntegrationEvent());
+        await emitOrganizationEvent(this.orgRepo, 'organization.deleted', event.toIntegrationEvent());
       }
 
       return Result.ok(deleted);
@@ -328,7 +350,7 @@ export class AddOrganizationMemberUseCase {
 
       const memberDto = member.toDto();
       const event = new OrganizationMemberAddedEvent(memberDto, input.correlationId);
-      await rabbitmq.publish('organization.member_added', event.toIntegrationEvent());
+      await emitOrganizationEvent(this.orgRepo, 'organization.member_added', event.toIntegrationEvent());
 
       return Result.ok(memberDto);
     } catch (err: any) {
@@ -428,7 +450,7 @@ export class RemoveOrganizationMemberUseCase {
       const removed = await this.memberRepo.delete(params.memberId);
       if (removed) {
         const event = new OrganizationMemberRemovedEvent(params.organizationId, params.memberId, member.userId, params.correlationId);
-        await rabbitmq.publish('organization.member_removed', event.toIntegrationEvent());
+        await emitOrganizationEvent(this.memberRepo, 'organization.member_removed', event.toIntegrationEvent());
       }
 
       return Result.ok(removed);

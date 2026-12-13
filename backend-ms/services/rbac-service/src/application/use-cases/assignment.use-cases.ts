@@ -3,6 +3,8 @@ import { UserRoleAssignment } from '../../domain/entities/user-role-assignment.e
 import { IUserRoleRepository } from '../../domain/repositories/user-role-repository.interface.js';
 import { IRoleRepository } from '../../domain/repositories/role-repository.interface.js';
 import { rabbitmq } from '../../shared/infrastructure/messaging/rabbitmq.service.js';
+import { redisClient } from '../../shared/infrastructure/cache/redis-client.js';
+import { recordOutboxEventStandalone } from '../../shared/infrastructure/messaging/outbox-publisher.js';
 import {
   createUserRoleAssignedEvent,
   createUserRoleRevokedEvent
@@ -45,6 +47,11 @@ export class AssignRoleToUserUseCase {
 
     const saved = await this.userRoleRepo.assignRole(assignment);
 
+    if (redisClient.isEnabled()) {
+      const epoch = (await redisClient.get(`rbac:ver:${tenantId}`)) || '0';
+      await redisClient.del(`rbac:perms:${tenantId}:${epoch}:${dto.userId}`);
+    }
+
     const evt = createUserRoleAssignedEvent({
       assignmentId: saved.id,
       tenantId: saved.tenantId,
@@ -52,7 +59,19 @@ export class AssignRoleToUserUseCase {
       roleId: saved.roleId,
       assignedBy: saved.assignedBy
     });
-    await rabbitmq.publish(evt.eventName, evt);
+    if (this.userRoleRepo.constructor?.name === 'PostgresUserRoleRepository') {
+      await recordOutboxEventStandalone('rbac', {
+        id: evt.id,
+        tenantId: evt.tenantId,
+        aggregateId: evt.aggregateId,
+        routingKey: evt.eventName,
+        eventName: evt.eventName,
+        payload: evt.payload,
+        version: evt.version
+      }).catch(() => {});
+    } else {
+      await rabbitmq.publish(evt.eventName, evt);
+    }
 
     return saved;
   }
@@ -71,12 +90,29 @@ export class RevokeRoleFromUserUseCase {
 
     const revoked = await this.userRoleRepo.revokeRole(tenantId, userId, roleId);
 
+    if (redisClient.isEnabled()) {
+      const epoch = (await redisClient.get(`rbac:ver:${tenantId}`)) || '0';
+      await redisClient.del(`rbac:perms:${tenantId}:${epoch}:${userId}`);
+    }
+
     const evt = createUserRoleRevokedEvent({
       tenantId,
       userId,
       roleId
     });
-    await rabbitmq.publish(evt.eventName, evt);
+    if (this.userRoleRepo.constructor?.name === 'PostgresUserRoleRepository') {
+      await recordOutboxEventStandalone('rbac', {
+        id: evt.id,
+        tenantId: evt.tenantId,
+        aggregateId: evt.aggregateId,
+        routingKey: evt.eventName,
+        eventName: evt.eventName,
+        payload: evt.payload,
+        version: evt.version
+      }).catch(() => {});
+    } else {
+      await rabbitmq.publish(evt.eventName, evt);
+    }
 
     return revoked;
   }
@@ -120,9 +156,29 @@ export class CheckUserPermissionQuery {
   ) {}
 
   async execute(tenantId: string, userId: string, permission: string): Promise<CheckPermissionResult> {
-    const assignments = await this.userRoleRepo.getUserRoles(tenantId, userId);
-    const userRoles = assignments.map(a => a.roleName || a.roleId);
-    const permissions = await this.userRoleRepo.getUserPermissions(tenantId, userId);
+    let userRoles: string[] | undefined;
+    let permissions: string[] | undefined;
+    const tid = tenantId || 'default';
+    let cacheKey: string | null = null;
+
+    if (redisClient.isEnabled()) {
+      const epoch = (await redisClient.get(`rbac:ver:${tid}`)) || '0';
+      cacheKey = `rbac:perms:${tid}:${epoch}:${userId}`;
+      const cached = await redisClient.getJson<{ userRoles: string[]; permissions: string[] }>(cacheKey);
+      if (cached && Array.isArray(cached.permissions)) {
+        userRoles = cached.userRoles || [];
+        permissions = cached.permissions;
+      }
+    }
+
+    if (!userRoles || !permissions) {
+      const assignments = await this.userRoleRepo.getUserRoles(tid, userId);
+      userRoles = assignments.map(a => a.roleName || a.roleId);
+      permissions = await this.userRoleRepo.getUserPermissions(tid, userId);
+      if (cacheKey) {
+        await redisClient.setJsonEx(cacheKey, { userRoles, permissions }, 60);
+      }
+    }
 
     const perm = permission.trim().toLowerCase();
     const permSet = new Set(permissions.map(p => p.toLowerCase()));
@@ -139,7 +195,7 @@ export class CheckUserPermissionQuery {
 
     return {
       userId,
-      tenantId,
+      tenantId: tid,
       permission,
       allowed,
       userRoles,

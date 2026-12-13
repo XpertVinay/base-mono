@@ -3,40 +3,15 @@ import * as protoLoader from '@grpc/proto-loader';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import type { Express } from 'express';
-import jwt from 'jsonwebtoken';
 import { SearchQueryUseCase } from '../application/use-cases/search.use-cases.js';
 import { logger } from '../shared/infrastructure/logger.js';
+import { verifyGrpcAuth, withGrpcAuth } from '../shared/infrastructure/grpc-auth.interceptor.js';
 import { invokeExpressApp } from './express-grpc-bridge.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export function verifyGrpcAuth(call: any): boolean {
-  const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
-  // Check metadata for x-internal-secret
-  const metadataSecret = call.metadata?.get?.('x-internal-secret')?.[0];
-  if (metadataSecret && metadataSecret === internalSecret) {
-    return true;
-  }
-  // Check request headers (for Dispatch RPC forwarded by gateway)
-  const reqSecret = call.request?.headers?.['x-internal-secret'];
-  if (reqSecret && reqSecret === internalSecret) {
-    return true;
-  }
-  // Check metadata or request headers for authorization Bearer token
-  const authHeader = call.metadata?.get?.('authorization')?.[0] || call.request?.headers?.['authorization'];
-  if (authHeader && typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.substring(7);
-    const jwtSecret = process.env.JWT_SECRET || 'dev-jwt-super-secret-key-for-iam-service-32-chars';
-    try {
-      jwt.verify(token, jwtSecret);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
+export { verifyGrpcAuth };
 
 export function startSearchGrpcServer(
   searchUseCase: SearchQueryUseCase,
@@ -57,7 +32,7 @@ export function startSearchGrpcServer(
 
   const server = new grpc.Server();
 
-  server.addService(searchProto.SearchService.service, {
+  server.addService(searchProto.SearchService.service, withGrpcAuth({
     Search: async (call: any, callback: any) => {
       if (!verifyGrpcAuth(call)) {
         return callback({
@@ -140,7 +115,7 @@ export function startSearchGrpcServer(
         });
       }
     }
-  });
+  }, { publicMethods: ['HealthCheck'] }));
 
   server.bindAsync(
     `0.0.0.0:${port}`,

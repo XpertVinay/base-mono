@@ -5,6 +5,9 @@ package inventory;
 service InventoryService {
   rpc CheckStock (CheckStockRequest) returns (CheckStockResponse);
   rpc ReserveStock (ReserveStockRequest) returns (ReserveStockResponse);
+  rpc ReleaseStock (ReleaseStockRequest) returns (ReleaseStockResponse);
+  rpc ReserveItems (ReserveItemsRequest) returns (ReserveItemsResponse);
+  rpc ReleaseItems (ReleaseItemsRequest) returns (ReleaseItemsResponse);
   rpc GetStock (GetStockRequest) returns (GetStockResponse);
   rpc AddStock (AddStockRequest) returns (AddStockResponse);
   rpc HealthCheck (HealthCheckRequest) returns (HealthCheckResponse);
@@ -47,6 +50,8 @@ message InventoryItemData {
   int32 reservedQuantity = 4;
   int32 totalQuantity = 5;
   string updatedAt = 6;
+  double unitPrice = 7;
+  string name = 8;
 }
 
 message GetStockResponse {
@@ -136,4 +141,50 @@ message ReserveStockResponse {
 
   // Direct backwards-compatibility fields
   bool success = 6;
+}
+
+message ReleaseStockRequest {
+  string productId = 1;
+  int32 quantity = 2;
+  string orderId = 3;
+}
+
+message ReleaseStockResponse {
+  bool status = 1;
+  string message = 2;
+  repeated ErrorItem errors = 3;
+  StandardMetaData meta_data = 4;
+  ReserveStockData data = 5;
+  bool success = 6;
+}
+
+message StockItemQuantity {
+  string productId = 1;
+  int32 quantity = 2;
+}
+
+message ReserveItemsRequest {
+  string orderId = 1;
+  repeated StockItemQuantity items = 2;
+}
+
+message ReserveItemsResponse {
+  bool status = 1;
+  string message = 2;
+  repeated ErrorItem errors = 3;
+  StandardMetaData meta_data = 4;
+  bool success = 5;
+}
+
+message ReleaseItemsRequest {
+  string orderId = 1;
+  repeated StockItemQuantity items = 2;
+}
+
+message ReleaseItemsResponse {
+  bool status = 1;
+  string message = 2;
+  repeated ErrorItem errors = 3;
+  StandardMetaData meta_data = 4;
+  bool success = 5;
 }

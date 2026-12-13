@@ -4,14 +4,21 @@ dotenv.config();
 import { createApp } from './app.js';
 import { dbPool } from './shared/infrastructure/database/connection-pool.js';
 import { rabbitmq } from './shared/infrastructure/messaging/rabbitmq.service.js';
+import { OutboxRelayWorker } from './shared/infrastructure/messaging/outbox-publisher.js';
 import { startOrganizationGrpcServer } from './grpc/organization.grpc-server.js';
 import { logger } from './shared/infrastructure/logger.js';
+import { assertProductionSecrets } from './shared/infrastructure/config/secrets.config.js';
+import { markServerShuttingDown, shutdownTelemetry } from './shared/infrastructure/telemetry.js';
 
 async function bootstrap() {
+  assertProductionSecrets({ serviceName: 'organization-service' });
   const port = parseInt(process.env.PORT || '4012', 10);
   const grpcPort = parseInt(process.env.GRPC_PORT || '50062', 10);
 
   await rabbitmq.connect();
+
+  const outboxWorker = new OutboxRelayWorker('organizations');
+  outboxWorker.start();
 
   const { app, orgRepo, memberRepo } = createApp();
 
@@ -25,6 +32,7 @@ async function bootstrap() {
   const shutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    markServerShuttingDown();
     logger.info(`Received ${signal}. Gracefully shutting down organization-service...`);
 
     const forceTimer = setTimeout(() => {
@@ -48,8 +56,10 @@ async function bootstrap() {
       });
       logger.info("gRPC server drained and closed");
 
+      await outboxWorker.stop();
       await rabbitmq.close();
       await dbPool.close();
+      await shutdownTelemetry('organization-service');
 
       logger.info("organization-service shut down cleanly");
       clearTimeout(forceTimer);

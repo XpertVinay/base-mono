@@ -1,8 +1,13 @@
 import crypto from 'crypto';
+import { getEncryptionSecret, isPlaceholderSecret, isProductionEnv } from './config/secrets.config.js';
 
 export class CryptoService {
   public static hash(data: string, salt: string = ''): string {
-    return crypto.createHmac('sha256', salt || 'secret-salt').update(data).digest('hex');
+    const effectiveSalt = salt || process.env.HASH_SALT || (isProductionEnv() ? '' : 'dev-hash-salt');
+    if (isProductionEnv() && (!effectiveSalt || isPlaceholderSecret(effectiveSalt))) {
+      throw new Error('FATAL SECURITY CONFIG: HASH_SALT or explicit salt must be provided in production');
+    }
+    return crypto.createHmac('sha256', effectiveSalt).update(data).digest('hex');
   }
 
   public static randomToken(bytes: number = 32): string {
@@ -10,12 +15,7 @@ export class CryptoService {
   }
 
   private static deriveKey(secret?: string): Buffer {
-    const rawSecret =
-      secret ||
-      process.env.OIDC_ENCRYPTION_KEY ||
-      process.env.JWT_SECRET ||
-      'dev-jwt-super-secret-key-for-iam-service-32-chars';
-    return crypto.createHash('sha256').update(rawSecret).digest();
+    return getEncryptionSecret(secret);
   }
 
   public static encrypt(plainText: string, secret?: string): string {

@@ -7,6 +7,13 @@ import { tenantContextMiddleware } from './shared/presentation/tenant.middleware
 import { rateLimiter } from './shared/presentation/rate-limiter.middleware.js';
 import { createServiceMetrics } from './shared/presentation/metrics.middleware.js';
 import { errorHandlerMiddleware, NotFoundError } from './shared/presentation/error-handler.middleware.js';
+import { rabbitmq } from './shared/infrastructure/messaging/rabbitmq.service.js';
+import {
+  createLivenessHandler,
+  createReadinessHandler,
+  createTracingMiddleware
+} from './shared/infrastructure/telemetry.js';
+import { dbPool } from './shared/infrastructure/database/connection-pool.js';
 import { PostgresOrderRepository } from './infrastructure/persistence/postgres-order.repository.js';
 import { IOrderRepository } from './domain/repositories/order-repository.interface.js';
 import {
@@ -23,7 +30,7 @@ import {
   DeleteOrderUseCase
 } from './application/commands/backoffice-order.use-cases.js';
 import { OrderController } from './presentation/http/order.controller.js';
-import { createOrderRouter } from './presentation/http/order.routes.js';
+import { createOrderRouter, createBackofficeOrderRouter } from './presentation/http/order.routes.js';
 import { InventoryGrpcClient } from './grpc/inventory-grpc.client.js';
 
 export function createApp(customRepo?: IOrderRepository): {
@@ -49,6 +56,7 @@ export function createApp(customRepo?: IOrderRepository): {
   app.get('/metrics', metrics.metricsHandler());
   app.use(express.json({ limit: '1mb' }));
   app.use(correlationIdMiddleware);
+  app.use(createTracingMiddleware('order-service'));
   app.use(tenantContextMiddleware());
   app.use(rateLimiter());
 
@@ -77,19 +85,21 @@ export function createApp(customRepo?: IOrderRepository): {
     deleteOrderUseCase
   );
   const router = createOrderRouter(controller);
+  const backofficeRouter = createBackofficeOrderRouter(controller);
 
-  const healthHandler = (_req: express.Request, res: express.Response) =>
-    res.status(200).json({
-      status: 'ok',
-      service: 'order-service',
-      timestamp: new Date().toISOString()
-    });
+  const healthHandler = createLivenessHandler('order-service');
+  const readinessHandler = createReadinessHandler({
+    serviceName: 'order-service',
+    checkDb: () => dbPool.checkHealth(),
+    checkBroker: () => rabbitmq.isConnected()
+  });
 
+  app.get(['/ready', '/health/ready'], readinessHandler);
   app.get(
     [
       '/health',
-      '/ready',
       '/live',
+      '/health/live',
       '/api/v1/orders/health',
       '/api/orders/health',
       '/api/v1/order/health',
@@ -99,13 +109,15 @@ export function createApp(customRepo?: IOrderRepository): {
   );
 
   // Canonical Back-Office Routes (Feature F12)
-  app.use('/api/v1/backoffice/orders', router);
-  app.use('/api/backoffice/orders', router);
+  app.use('/api/v1/backoffice/orders', backofficeRouter);
+  app.use('/api/backoffice/orders', backofficeRouter);
+  app.use('/api/v1/orders/backoffice/orders', backofficeRouter);
+  app.use('/api/orders/backoffice/orders', backofficeRouter);
+  app.use('/api/v1/orders/backoffice', backofficeRouter);
+  app.use('/api/orders/backoffice', backofficeRouter);
 
   app.use('/api/v1/orders', router);
   app.use('/api/orders', router);
-  app.use('/api/v1/orders/backoffice', router);
-  app.use('/api/orders/backoffice', router);
   app.use('/api/v1/orders/admin', router);
   app.use('/api/orders/admin', router);
 

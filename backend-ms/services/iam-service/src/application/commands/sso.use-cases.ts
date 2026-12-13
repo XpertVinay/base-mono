@@ -12,6 +12,8 @@ import { IOidcProviderRegistry } from '../ports/oidc-provider-adapter.port.js';
 import { ProviderResolverService } from '../services/provider-resolver.service.js';
 import { CryptoService } from '../../shared/infrastructure/crypto.service.js';
 import { rabbitmq } from '../../shared/infrastructure/messaging/rabbitmq.service.js';
+import { redisClient } from '../../shared/infrastructure/cache/redis-client.js';
+import { recordOutboxEventStandalone } from '../../shared/infrastructure/messaging/outbox-publisher.js';
 import { verifyOidcLogoutToken } from '../../infrastructure/oidc/oidc-crypto.util.js';
 import {
   ServiceProviderTokenDto,
@@ -261,7 +263,11 @@ export class IntrospectSsoTokenUseCase implements UseCase<IntrospectSsoTokenComm
       }
 
       if (decoded.sid) {
-        const revoked = await this.ssoSessionRepo.isRevoked(String(decoded.sid));
+        const sidStr = String(decoded.sid);
+        if (redisClient.isEnabled() && (await redisClient.get(`sso:revoked:${sidStr}`)) !== null) {
+          return Result.ok({ active: false, reason: 'SESSION_REVOKED' });
+        }
+        const revoked = await this.ssoSessionRepo.isRevoked(sidStr);
         if (revoked) {
           return Result.ok({ active: false, reason: 'SESSION_REVOKED' });
         }
@@ -339,23 +345,34 @@ export class InitiateSloLogoutUseCase implements UseCase<InitiateSloLogoutComman
       ? await this.ssoSessionRepo.findById(command.sessionId)
       : undefined;
 
-    if (command.allSessions) {
+    const revokedSessionIds: string[] = [];
+    if (command.allSessions || !command.sessionId) {
+      const activeSessions = await this.ssoSessionRepo.listActiveByUser(command.userId, command.tenantId);
       revokedSessions = await this.ssoSessionRepo.revokeByUser(
         command.userId,
         command.tenantId,
-        'Global Single Logout (SLO)'
+        command.allSessions ? 'Global Single Logout (SLO)' : 'Single Logout (SLO)'
       );
+      for (const s of activeSessions) {
+        revokedSessionIds.push(s.id);
+      }
+      if (command.sessionId && !revokedSessionIds.includes(command.sessionId)) {
+        revokedSessionIds.push(command.sessionId);
+      }
     } else if (command.sessionId) {
       if (targetSession && targetSession.userId === command.userId && targetSession.tenantId === command.tenantId) {
         const revoked = await this.ssoSessionRepo.revokeById(command.sessionId, 'Single Logout (SLO)');
-        if (revoked) revokedSessions = 1;
+        if (revoked) {
+          revokedSessions = 1;
+          revokedSessionIds.push(command.sessionId);
+        }
       }
-    } else {
-      revokedSessions = await this.ssoSessionRepo.revokeByUser(
-        command.userId,
-        command.tenantId,
-        'Single Logout (SLO)'
-      );
+    }
+
+    if (redisClient.isEnabled()) {
+      for (const sid of revokedSessionIds) {
+        await redisClient.setEx(`sso:revoked:${sid}`, '1', 86400);
+      }
     }
 
     // Build upstream IdP RP-Initiated Logout URL if session used a federated provider
@@ -381,7 +398,7 @@ export class InitiateSloLogoutUseCase implements UseCase<InitiateSloLogoutComman
       }
     }
 
-    await rabbitmq.publish('iam.sso_session_revoked', {
+    const sloEvent = {
       id: crypto.randomUUID(),
       eventName: 'iam.sso_session_revoked',
       aggregateId: command.sessionId || command.userId,
@@ -395,7 +412,20 @@ export class InitiateSloLogoutUseCase implements UseCase<InitiateSloLogoutComman
         revokedSessions
       },
       version: 1
-    });
+    };
+    if (this.ssoSessionRepo.constructor?.name === 'PostgresSsoSessionRepository') {
+      await recordOutboxEventStandalone('iam', {
+        id: sloEvent.id,
+        tenantId: sloEvent.tenantId,
+        aggregateId: sloEvent.aggregateId,
+        routingKey: sloEvent.eventName,
+        eventName: sloEvent.eventName,
+        payload: sloEvent.payload,
+        version: sloEvent.version
+      }).catch(() => {});
+    } else {
+      await rabbitmq.publish(sloEvent.eventName, sloEvent);
+    }
 
     return Result.ok({
       loggedOut: true,
@@ -461,6 +491,9 @@ export class HandleBackchannelLogoutUseCase implements UseCase<BackchannelLogout
     if (claims.sid) {
       const ok = await this.ssoSessionRepo.revokeById(claims.sid, 'IdP back-channel logout');
       if (ok) revokedSessions += 1;
+      if (redisClient.isEnabled()) {
+        await redisClient.setEx(`sso:revoked:${claims.sid}`, '1', 86400);
+      }
     }
     if (claims.sub) {
       revokedSessions += await this.ssoSessionRepo.revokeByFederatedSubject(
@@ -471,7 +504,7 @@ export class HandleBackchannelLogoutUseCase implements UseCase<BackchannelLogout
       );
     }
 
-    await rabbitmq.publish('iam.sso_session_revoked', {
+    const bcEvent = {
       id: crypto.randomUUID(),
       eventName: 'iam.sso_session_revoked',
       aggregateId: claims.sid || claims.sub || provider.id,
@@ -486,7 +519,20 @@ export class HandleBackchannelLogoutUseCase implements UseCase<BackchannelLogout
         source: 'backchannel_logout'
       },
       version: 1
-    });
+    };
+    if (this.ssoSessionRepo.constructor?.name === 'PostgresSsoSessionRepository') {
+      await recordOutboxEventStandalone('iam', {
+        id: bcEvent.id,
+        tenantId: bcEvent.tenantId,
+        aggregateId: bcEvent.aggregateId,
+        routingKey: bcEvent.eventName,
+        eventName: bcEvent.eventName,
+        payload: bcEvent.payload,
+        version: bcEvent.version
+      }).catch(() => {});
+    } else {
+      await rabbitmq.publish(bcEvent.eventName, bcEvent);
+    }
 
     return Result.ok({ revokedSessions });
   }

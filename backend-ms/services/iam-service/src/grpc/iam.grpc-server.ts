@@ -8,6 +8,7 @@ import { IUserRepository } from '../domain/repositories/user-repository.interfac
 import { ITenantRepository } from '../domain/repositories/tenant-repository.interface.js';
 import { ISsoSessionRepository } from '../domain/repositories/sso-session-repository.interface.js';
 import { logger } from '../shared/infrastructure/logger.js';
+import { withGrpcAuth } from '../shared/infrastructure/grpc-auth.interceptor.js';
 import { invokeExpressApp } from './express-grpc-bridge.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -34,7 +35,7 @@ export function startIamGrpcServer(
 
   const server = new grpc.Server();
 
-  server.addService(iamProto.IAMService.service, {
+  server.addService(iamProto.IAMService.service, withGrpcAuth({
     VerifyToken: async (call: any, callback: any) => {
       const { token, expectedTenantId } = call.request;
       const secret = process.env.JWT_SECRET || 'dev-jwt-super-secret-key-for-iam-service-32-chars';
@@ -318,7 +319,7 @@ export function startIamGrpcServer(
         });
       }
     }
-  });
+  }, { publicMethods: ['HealthCheck'] }));
 
   server.bindAsync(
     `0.0.0.0:${port}`,

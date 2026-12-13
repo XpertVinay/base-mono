@@ -3,6 +3,7 @@ import * as protoLoader from '@grpc/proto-loader';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { logger } from '../shared/infrastructure/logger.js';
+import { getInternalServiceSecret } from '../shared/infrastructure/config/secrets.config.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -111,6 +112,11 @@ export class ConfigGrpcClient {
     return new Promise((resolve) => {
       const metadata = new grpc.Metadata();
       metadata.add('x-tenant-id', tid);
+      try {
+        metadata.add('x-internal-secret', getInternalServiceSecret());
+      } catch {
+        // Handled cleanly if unconfigured in isolated unit mock tests
+      }
 
       const deadline = new Date(Date.now() + this.callDeadlineMs);
 
@@ -168,6 +174,11 @@ export class ConfigGrpcClient {
     return new Promise((resolve) => {
       const metadata = new grpc.Metadata();
       metadata.add('x-tenant-id', tid);
+      try {
+        metadata.add('x-internal-secret', getInternalServiceSecret());
+      } catch {
+        // Handled cleanly if unconfigured in isolated unit mock tests
+      }
 
       const deadline = new Date(Date.now() + this.callDeadlineMs);
 

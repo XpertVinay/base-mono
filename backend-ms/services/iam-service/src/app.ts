@@ -3,6 +3,12 @@ import helmet from 'helmet';
 import cors from 'cors';
 import compression from 'compression';
 import { correlationIdMiddleware } from './shared/presentation/request-context.js';
+import {
+  createReadinessHandler,
+  createTracingMiddleware
+} from './shared/infrastructure/telemetry.js';
+import { dbPool } from './shared/infrastructure/database/connection-pool.js';
+import { rabbitmq } from './shared/infrastructure/messaging/rabbitmq.service.js';
 import { tenantContextMiddleware } from './shared/presentation/tenant.middleware.js';
 import { rateLimiter } from './shared/presentation/rate-limiter.middleware.js';
 import { createServiceMetrics } from './shared/presentation/metrics.middleware.js';
@@ -130,6 +136,7 @@ export function createApp(deps: IamAppDependencies = {}): {
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: true, limit: '1mb' }));
   app.use(correlationIdMiddleware);
+  app.use(createTracingMiddleware('iam-service'));
   app.use(tenantContextMiddleware());
   app.use(rateLimiter());
 
@@ -305,7 +312,7 @@ export function createApp(deps: IamAppDependencies = {}): {
   const backOfficeRouter = createBackOfficeRouter(backOfficeController);
 
   // Health probe
-  const healthHandler = (_req: express.Request, res: express.Response) =>
+  const healthHandler = async (_req: express.Request, res: express.Response) => {
     res.status(200).json({
       status: 'ok',
       service: 'iam-service',
@@ -314,12 +321,20 @@ export function createApp(deps: IamAppDependencies = {}): {
       supportedOidcProviders: oidcRegistry.listSupportedTypes(),
       timestamp: new Date().toISOString()
     });
+  }
 
+  const readinessHandler = createReadinessHandler({
+    serviceName: 'iam-service',
+    checkDb: () => dbPool.checkHealth(),
+    checkBroker: () => rabbitmq.isConnected()
+  });
+
+  app.get(['/ready', '/health/ready'], readinessHandler);
   app.get(
     [
       '/health',
-      '/ready',
       '/live',
+      '/health/live',
       '/api/v1/iam/health',
       '/api/iam/health',
       '/api/v1/health',

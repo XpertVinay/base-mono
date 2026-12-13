@@ -3,25 +3,31 @@ dotenv.config();
 
 import { createApp } from './app.js';
 import { logger } from './shared/infrastructure/logger.js';
+import { redisClient } from './shared/infrastructure/cache/redis-client.js';
+import { markServerShuttingDown, shutdownTelemetry } from './shared/infrastructure/telemetry.js';
 
 async function bootstrap() {
   const port = parseInt(process.env.PORT || '4000', 10);
   const host = process.env.HOST || '0.0.0.0';
 
-  const { app, grpcManager } = createApp();
+  const { app, grpcManager, httpProxy, upstreamTransport } = createApp();
 
   const server = app.listen(port, host, () => {
-    logger.info(`🌐 API Gateway running at http://${host}:${port} (gRPC Upstream Dispatch Enabled)`);
+    logger.info(`🌐 API Gateway running at http://${host}:${port} (Upstream Transport: ${upstreamTransport.toUpperCase()})`);
     logger.info(`📚 Swagger UI API Docs: http://${host}:${port}/api-docs`);
     logger.info(`💓 Gateway Health check: http://${host}:${port}/api/v1/health`);
-    logger.info(`📊 Aggregated gRPC Health check: http://${host}:${port}/api/v1/health/detailed`);
-    logger.info('🔌 Mapped gRPC Upstreams:', grpcManager.getServiceMap());
+    logger.info(`📊 Aggregated Health check: http://${host}:${port}/api/v1/health/detailed`);
+    logger.info(
+      '🔌 Mapped Upstreams:',
+      upstreamTransport === 'http2' ? httpProxy.getServiceMap() : grpcManager.getServiceMap()
+    );
   });
 
   let isShuttingDown = false;
   const shutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    markServerShuttingDown();
     logger.info(`Received ${signal}. Gracefully shutting down API Gateway...`);
 
     const forceTimer = setTimeout(() => {
@@ -34,8 +40,11 @@ async function bootstrap() {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       logger.info('HTTP server closed to new connections');
 
+      httpProxy.closeAll();
       grpcManager.closeAll();
-      logger.info('gRPC client channels closed');
+      await redisClient.close();
+      await shutdownTelemetry('api-gateway');
+      logger.info('Upstream HTTP/gRPC pools and Redis client closed');
 
       logger.info('API Gateway shut down cleanly');
       clearTimeout(forceTimer);

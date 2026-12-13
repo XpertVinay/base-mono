@@ -1,9 +1,12 @@
+import crypto from 'node:crypto';
 import { v4 as uuidv4 } from 'uuid';
 import { Role } from '../../domain/entities/role.entity.js';
 import { IRoleRepository, ListRolesOptions } from '../../domain/repositories/role-repository.interface.js';
 import { IPermissionRepository } from '../../domain/repositories/permission-repository.interface.js';
 import { IUserRoleRepository } from '../../domain/repositories/user-role-repository.interface.js';
 import { rabbitmq } from '../../shared/infrastructure/messaging/rabbitmq.service.js';
+import { redisClient } from '../../shared/infrastructure/cache/redis-client.js';
+import { recordOutboxEventStandalone } from '../../shared/infrastructure/messaging/outbox-publisher.js';
 import {
   createRoleCreatedEvent,
   createRoleUpdatedEvent,
@@ -54,6 +57,10 @@ export class CreateRoleUseCase {
 
     const saved = await this.roleRepo.create(role);
 
+    if (redisClient.isEnabled()) {
+      await redisClient.setEx(`rbac:ver:${saved.tenantId}`, crypto.randomUUID(), 86400);
+    }
+
     const evt = createRoleCreatedEvent({
       id: saved.id,
       tenantId: saved.tenantId,
@@ -61,7 +68,19 @@ export class CreateRoleUseCase {
       isSystem: saved.isSystem,
       permissions: saved.permissions
     });
-    await rabbitmq.publish(evt.eventName, evt);
+    if (this.roleRepo.constructor?.name === 'PostgresRoleRepository') {
+      await recordOutboxEventStandalone('rbac', {
+        id: evt.id,
+        tenantId: evt.tenantId,
+        aggregateId: evt.aggregateId,
+        routingKey: evt.eventName,
+        eventName: evt.eventName,
+        payload: evt.payload,
+        version: evt.version
+      }).catch(() => {});
+    } else {
+      await rabbitmq.publish(evt.eventName, evt);
+    }
 
     return saved;
   }
@@ -138,13 +157,29 @@ export class UpdateRoleUseCase {
 
     const updated = await this.roleRepo.update(role);
 
+    if (redisClient.isEnabled()) {
+      await redisClient.setEx(`rbac:ver:${updated.tenantId}`, crypto.randomUUID(), 86400);
+    }
+
     const evt = createRoleUpdatedEvent({
       id: updated.id,
       tenantId: updated.tenantId,
       name: updated.name,
       permissions: updated.permissions
     });
-    await rabbitmq.publish(evt.eventName, evt);
+    if (this.roleRepo.constructor?.name === 'PostgresRoleRepository') {
+      await recordOutboxEventStandalone('rbac', {
+        id: evt.id,
+        tenantId: evt.tenantId,
+        aggregateId: evt.aggregateId,
+        routingKey: evt.eventName,
+        eventName: evt.eventName,
+        payload: evt.payload,
+        version: evt.version
+      }).catch(() => {});
+    } else {
+      await rabbitmq.publish(evt.eventName, evt);
+    }
 
     return updated;
   }
@@ -177,12 +212,28 @@ export class DeleteRoleUseCase {
 
     const deleted = await this.roleRepo.delete(tenantId, id);
 
+    if (redisClient.isEnabled()) {
+      await redisClient.setEx(`rbac:ver:${tenantId || 'default'}`, crypto.randomUUID(), 86400);
+    }
+
     const evt = createRoleDeletedEvent({
       roleId: id,
       tenantId,
       name: role.name
     });
-    await rabbitmq.publish(evt.eventName, evt);
+    if (this.roleRepo.constructor?.name === 'PostgresRoleRepository') {
+      await recordOutboxEventStandalone('rbac', {
+        id: evt.id,
+        tenantId: evt.tenantId,
+        aggregateId: evt.aggregateId,
+        routingKey: evt.eventName,
+        eventName: evt.eventName,
+        payload: evt.payload,
+        version: evt.version
+      }).catch(() => {});
+    } else {
+      await rabbitmq.publish(evt.eventName, evt);
+    }
 
     return deleted;
   }

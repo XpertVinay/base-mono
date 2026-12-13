@@ -10,7 +10,6 @@ import {
   BadGatewayError
 } from '../domain/errors.js';
 
-// Backward-compatible re-exports for Presentation layer & test suites
 export {
   AppError,
   NotFoundError,
@@ -27,8 +26,13 @@ export function errorHandlerMiddleware(
   res: Response,
   _next: NextFunction
 ): void {
-  const correlationId = req.context?.correlationId || (req.header('x-request-id') as string) || (req.header('x-correlation-id') as string) || `req-${Date.now()}`;
+  const correlationId =
+    req.context?.correlationId ||
+    (req.header('x-request-id') as string) ||
+    (req.header('x-correlation-id') as string) ||
+    `req-${Date.now()}`;
   const isDev = process.env.NODE_ENV !== 'production';
+  const serviceName = process.env.SERVICE_NAME || 'microservice';
 
   if (err instanceof AppError) {
     logger.warn(`AppError: ${err.message}`, {
@@ -52,14 +56,16 @@ export function errorHandlerMiddleware(
         requestId: correlationId,
         timestamp: new Date().toISOString(),
         pagination: null,
-        further_steps: ['Check transaction details or payment parameters'],
-        ...(isDev ? {
-          debug: {
-            service: 'transaction-service',
-            env: process.env.NODE_ENV || 'development',
-            code: err.code
-          }
-        } : {})
+        further_steps: ['Verify request parameters or permissions'],
+        ...(isDev
+          ? {
+              debug: {
+                service: serviceName,
+                env: process.env.NODE_ENV || 'development',
+                code: err.code
+              }
+            }
+          : {})
       }
     });
     return;
@@ -81,13 +87,36 @@ export function errorHandlerMiddleware(
         requestId: correlationId,
         timestamp: new Date().toISOString(),
         pagination: null,
-        further_steps: ['Check payment initiation payload schema in /api-docs'],
-        ...(isDev ? {
-          debug: {
-            service: 'transaction-service',
-            env: process.env.NODE_ENV || 'development'
-          }
-        } : {})
+        further_steps: ['Check request payload schema in /api-docs'],
+        ...(isDev
+          ? {
+              debug: {
+                service: serviceName,
+                env: process.env.NODE_ENV || 'development'
+              }
+            }
+          : {})
+      }
+    });
+    return;
+  }
+
+  if (err?.code === '22021' || err?.code === '22P02') {
+    res.status(400).json({
+      status: false,
+      message: 'Validation error: malformed input syntax or unsupported byte sequence',
+      data: null,
+      errors: [
+        {
+          code: 'VALIDATION_ERROR',
+          message: 'Input contains invalid characters or malformed identifier format'
+        }
+      ],
+      meta_data: {
+        requestId: correlationId,
+        timestamp: new Date().toISOString(),
+        pagination: null,
+        further_steps: ['Verify path and payload characters']
       }
     });
     return;
@@ -97,28 +126,34 @@ export function errorHandlerMiddleware(
 
   res.status(500).json({
     status: false,
-    message: process.env.NODE_ENV === 'production' 
-      ? 'An unexpected internal error occurred' 
-      : err.message || 'Internal Server Error',
+    message:
+      process.env.NODE_ENV === 'production'
+        ? 'An unexpected internal error occurred'
+        : err.message || 'Internal Server Error',
     data: null,
     errors: [
       {
         code: 'INTERNAL_SERVER_ERROR',
-        message: err.message || 'Internal Server Error'
+        message:
+          process.env.NODE_ENV === 'production'
+            ? 'An unexpected internal error occurred'
+            : err.message || 'Internal Server Error'
       }
     ],
     meta_data: {
       requestId: correlationId,
       timestamp: new Date().toISOString(),
       pagination: null,
-      further_steps: ['Retry operation or inspect transaction-service logs'],
-      ...(isDev ? {
-        debug: {
-          service: 'transaction-service',
-          env: process.env.NODE_ENV || 'development',
-          stack: err.stack
-        }
-      } : {})
+      further_steps: [`Retry operation or inspect ${serviceName} logs`],
+      ...(isDev
+        ? {
+            debug: {
+              service: serviceName,
+              env: process.env.NODE_ENV || 'development',
+              stack: err.stack
+            }
+          }
+        : {})
     }
   });
 }

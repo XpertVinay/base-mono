@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { redisClient } from '../infrastructure/cache/redis-client.js';
 
 interface RateLimitStore {
   count: number;
@@ -19,6 +20,7 @@ export interface RateLimiterOptions {
   max?: number;
   message?: string;
   maxEntries?: number;
+  keyPrefix?: string;
   keyGenerator?: (req: Request) => string;
   onLimitExceeded?: (req: Request, info: RateLimitViolationInfo) => void;
 }
@@ -42,6 +44,7 @@ export function rateLimiter(options?: RateLimiterOptions) {
   const max = options?.max || 120;
   const message = options?.message || 'Too many requests, please try again later.';
   const maxEntries = options?.maxEntries || 10000;
+  const keyPrefix = options?.keyPrefix || `rl:${windowMs}:${max}`;
   const keyGen = options?.keyGenerator || defaultKeyGenerator;
   const store = new Map<string, RateLimitStore>();
 
@@ -57,20 +60,13 @@ export function rateLimiter(options?: RateLimiterOptions) {
   }, sweepIntervalMs);
   cleanupTimer.unref();
 
-  return (req: Request, res: Response, next: NextFunction): void => {
-    const key = keyGen(req);
-    const now = Date.now();
-    const clientIp = (req.ip || req.socket?.remoteAddress || 'unknown') as string;
-
-    // Bounded capacity check: prevent memory exhaustion under high-burst / DoS attacks
+  const evaluateInMemory = (key: string, now: number): { count: number; resetTime: number } => {
     if (store.size >= maxEntries && !store.has(key)) {
-      // Pass 1: Prune expired entries
       for (const [k, e] of store.entries()) {
         if (now > e.resetTime) {
           store.delete(k);
         }
       }
-      // Pass 2: If still at capacity, evict oldest entries (FIFO / LRU head)
       while (store.size >= maxEntries) {
         const oldest = store.keys().next().value;
         if (oldest === undefined) break;
@@ -88,14 +84,25 @@ export function rateLimiter(options?: RateLimiterOptions) {
     }
 
     store.set(key, entry);
+    return { count: entry.count, resetTime: entry.resetTime };
+  };
 
-    const remaining = Math.max(0, max - entry.count);
+  const applyOutcome = (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+    key: string,
+    now: number,
+    result: { count: number; resetTime: number }
+  ): void => {
+    const clientIp = (req.ip || req.socket?.remoteAddress || 'unknown') as string;
+    const remaining = Math.max(0, max - result.count);
     res.setHeader('X-RateLimit-Limit', max);
     res.setHeader('X-RateLimit-Remaining', remaining);
-    res.setHeader('X-RateLimit-Reset', Math.ceil(entry.resetTime / 1000));
+    res.setHeader('X-RateLimit-Reset', Math.ceil(result.resetTime / 1000));
 
-    if (entry.count > max) {
-      const retryAfterSeconds = Math.max(1, Math.ceil((entry.resetTime - now) / 1000));
+    if (result.count > max) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((result.resetTime - now) / 1000));
       res.setHeader('Retry-After', retryAfterSeconds);
 
       if (options?.onLimitExceeded) {
@@ -103,10 +110,10 @@ export function rateLimiter(options?: RateLimiterOptions) {
           options.onLimitExceeded(req, {
             ip: clientIp,
             key,
-            count: entry.count,
+            count: result.count,
             max,
             windowMs,
-            firstViolationInWindow: entry.count === max + 1
+            firstViolationInWindow: result.count === max + 1
           });
         } catch {
           // Never fail rate-limit response if telemetry hook throws
@@ -124,6 +131,30 @@ export function rateLimiter(options?: RateLimiterOptions) {
     }
 
     next();
+  };
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const key = keyGen(req);
+    const now = Date.now();
+
+    if (!redisClient.isEnabled()) {
+      const result = evaluateInMemory(key, now);
+      applyOutcome(req, res, next, key, now, result);
+      return;
+    }
+
+    redisClient
+      .incrWindow(`${keyPrefix}:${key}`, windowMs)
+      .then((distributed) => {
+        const result = distributed
+          ? { count: distributed.count, resetTime: now + distributed.ttlMs }
+          : evaluateInMemory(key, now);
+        applyOutcome(req, res, next, key, now, result);
+      })
+      .catch(() => {
+        const result = evaluateInMemory(key, now);
+        applyOutcome(req, res, next, key, now, result);
+      });
   };
 }
 

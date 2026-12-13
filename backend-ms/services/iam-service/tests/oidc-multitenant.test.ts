@@ -1,4 +1,5 @@
 process.env.RABBITMQ_ENABLED = 'false';
+process.env.OIDC_ENCRYPTION_KEY = process.env.OIDC_ENCRYPTION_KEY || 'test-oidc-encryption-key-32-chars!!';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';

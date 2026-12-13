@@ -6,6 +6,7 @@ import type { Express } from 'express';
 import { CreateAssetUseCase } from '../application/commands/create-asset.use-case.js';
 import { ListAssetsQuery } from '../application/queries/list-assets.query.js';
 import { logger } from '../shared/infrastructure/logger.js';
+import { withGrpcAuth } from '../shared/infrastructure/grpc-auth.interceptor.js';
 import { invokeExpressApp } from './express-grpc-bridge.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -31,7 +32,7 @@ export function startAssetGrpcServer(
 
   const server = new grpc.Server();
 
-  server.addService(assetProto.AssetService.service, {
+  server.addService(assetProto.AssetService.service, withGrpcAuth({
     CreateAsset: async (call: any, callback: any) => {
       const requestId = `grpc-asset-${Date.now()}`;
       try {
@@ -136,7 +137,7 @@ export function startAssetGrpcServer(
         });
       }
     }
-  });
+  }, { publicMethods: ['HealthCheck'] }));
 
   server.bindAsync(
     `0.0.0.0:${port}`,

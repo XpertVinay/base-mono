@@ -13,6 +13,8 @@ export interface IInventoryRepository {
   findAll(tenantId?: string, options?: ListInventoryOptions): Promise<{ items: InventoryItem[]; total: number }>;
   reserveAtomic(productId: string, quantity: number, tenantId?: string): Promise<InventoryItem | null>;
   releaseAtomic(productId: string, quantity: number, tenantId?: string): Promise<InventoryItem | null>;
+  reserveBatchAtomic?(items: Array<{ productId: string; quantity: number }>, tenantId?: string): Promise<boolean>;
+  releaseBatchAtomic?(items: Array<{ productId: string; quantity: number }>, tenantId?: string): Promise<boolean>;
   save(item: InventoryItem): Promise<void>;
   update(item: InventoryItem): Promise<void>;
   delete(productId: string, tenantId?: string): Promise<boolean>;

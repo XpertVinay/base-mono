@@ -2,6 +2,8 @@ import * as grpc from '@grpc/grpc-js';
 import * as protoLoader from '@grpc/proto-loader';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { getInternalServiceSecret } from '../shared/infrastructure/config/secrets.config.js';
+import { CircuitBreakerRegistry, CircuitBreakerStatusSnapshot } from '../infrastructure/proxy/circuit-breaker.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -199,31 +201,21 @@ const CHANNEL_OPTIONS: grpc.ChannelOptions = {
   'grpc.max_send_message_length': 16 * 1024 * 1024
 };
 
-export interface CircuitBreakerState {
-  status: 'CLOSED' | 'OPEN' | 'HALF_OPEN';
-  failures: number;
-  lastFailureTime: number;
-  threshold: number;
-  cooldownMs: number;
-}
+export type CircuitBreakerState = CircuitBreakerStatusSnapshot;
 
 export class GrpcGatewayClientManager {
   private readonly clients = new Map<ServiceKey, any>();
   private readonly targets = new Map<ServiceKey, string>();
-  private readonly circuitBreakers = new Map<ServiceKey, CircuitBreakerState>();
+  private readonly circuitBreakers: CircuitBreakerRegistry<ServiceKey>;
   private readonly protoDir: string;
 
   constructor(targetOverrides?: Partial<Record<ServiceKey, string>>) {
     this.protoDir = path.resolve(__dirname, '../proto');
+    this.circuitBreakers = new CircuitBreakerRegistry<ServiceKey>(
+      Object.keys(GRPC_SERVICE_DEFINITIONS) as ServiceKey[]
+    );
 
     for (const def of Object.values(GRPC_SERVICE_DEFINITIONS)) {
-      this.circuitBreakers.set(def.key, {
-        status: 'CLOSED',
-        failures: 0,
-        lastFailureTime: 0,
-        threshold: parseInt(process.env.CIRCUIT_BREAKER_THRESHOLD || '5', 10),
-        cooldownMs: parseInt(process.env.CIRCUIT_BREAKER_COOLDOWN_MS || '10000', 10)
-      });
       let target = targetOverrides?.[def.key] || process.env[def.envVar];
       if (!target) {
         // Fallback: If HTTP service URL is defined (e.g. IAM_SERVICE_URL="http://iam-service:4001"), extract container hostname
@@ -278,7 +270,7 @@ export class GrpcGatewayClientManager {
   }
 
   getCircuitBreakerStatus(key: ServiceKey): CircuitBreakerState | undefined {
-    return this.circuitBreakers.get(key);
+    return this.circuitBreakers.getStatus(key);
   }
 
   dispatch(
@@ -292,21 +284,11 @@ export class GrpcGatewayClientManager {
       return Promise.reject(new Error(`gRPC client for service '${key}' is not registered`));
     }
 
-    const cb = this.circuitBreakers.get(key);
-    if (cb) {
-      if (cb.status === 'OPEN') {
-        const elapsed = Date.now() - cb.lastFailureTime;
-        if (elapsed > cb.cooldownMs) {
-          cb.status = 'HALF_OPEN';
-        } else {
-          const err: any = new Error(
-            `Circuit breaker is OPEN for service '${key}'. Downstream service is currently degraded.`
-          );
-          err.isCircuitBreakerOpen = true;
-          err.retryAfterSeconds = Math.max(1, Math.ceil((cb.cooldownMs - elapsed) / 1000));
-          return Promise.reject(err);
-        }
-      }
+    let probeState: { isHalfOpenProbe: boolean };
+    try {
+      probeState = this.circuitBreakers.beforeRequest(key);
+    } catch (err) {
+      return Promise.reject(err);
     }
 
     const metadata = new grpc.Metadata();
@@ -321,19 +303,15 @@ export class GrpcGatewayClientManager {
     return new Promise((resolve, reject) => {
       client.Dispatch(request, metadata, { deadline }, (err: grpc.ServiceError | null, response: any) => {
         if (err) {
-          if (cb) {
-            cb.failures++;
-            if (cb.failures >= cb.threshold || cb.status === 'HALF_OPEN') {
-              cb.status = 'OPEN';
-              cb.lastFailureTime = Date.now();
-            }
-          }
+          this.circuitBreakers.recordFailure(key, probeState.isHalfOpenProbe);
           return reject(err);
         }
 
-        if (cb) {
-          cb.status = 'CLOSED';
-          cb.failures = 0;
+        const statusCode = Number(response?.statusCode || 200);
+        if (statusCode >= 500) {
+          this.circuitBreakers.recordFailure(key, probeState.isHalfOpenProbe);
+        } else {
+          this.circuitBreakers.recordSuccess(key);
         }
 
         const rawBody = response?.body;
@@ -346,7 +324,7 @@ export class GrpcGatewayClientManager {
               : Buffer.alloc(0);
 
         resolve({
-          statusCode: Number(response?.statusCode || 200),
+          statusCode,
           headers: (response?.headers || {}) as Record<string, string>,
           body: bodyBuffer
         });
@@ -410,10 +388,17 @@ export class GrpcGatewayClientManager {
     if (!client) {
       return Promise.reject(new Error('IAM gRPC client not initialized'));
     }
+    const metadata = new grpc.Metadata();
+    try {
+      metadata.set('x-internal-secret', getInternalServiceSecret());
+    } catch {
+      // Ignore if unconfigured in isolated unit test
+    }
     const deadline = new Date(Date.now() + timeoutMs);
     return new Promise((resolve, reject) => {
       client.VerifyToken(
         { token, expectedTenantId: expectedTenantId || '' },
+        metadata,
         { deadline },
         (err: grpc.ServiceError | null, response: any) => {
           if (err) return reject(err);
@@ -436,6 +421,11 @@ export class GrpcGatewayClientManager {
     }
 
     const metadata = new grpc.Metadata();
+    try {
+      metadata.set('x-internal-secret', getInternalServiceSecret());
+    } catch {
+      // Ignore if unconfigured in isolated unit test
+    }
     for (const [k, v] of Object.entries(metadataEntries || {})) {
       if (v !== undefined && v !== '') {
         metadata.set(k.toLowerCase(), String(v));

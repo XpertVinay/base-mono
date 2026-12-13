@@ -6,6 +6,8 @@ import { dbPool } from './shared/infrastructure/database/connection-pool.js';
 import { rabbitmq } from './shared/infrastructure/messaging/rabbitmq.service.js';
 import { startNotificationGrpcServer } from './grpc/notification.grpc-server.js';
 import { logger } from './shared/infrastructure/logger.js';
+import { assertProductionSecrets } from './shared/infrastructure/config/secrets.config.js';
+import { markServerShuttingDown, shutdownTelemetry } from './shared/infrastructure/telemetry.js';
 
 import { NotificationEventSubscriber } from './presentation/events/notification-event.subscriber.js';
 import { UserRegisteredNotificationHandler } from './presentation/events/user-registered.handler.js';
@@ -13,6 +15,7 @@ import { OrderCreatedNotificationHandler } from './presentation/events/order-cre
 import { TransactionCompletedNotificationHandler } from './presentation/events/transaction-completed.handler.js';
 
 async function bootstrap() {
+  assertProductionSecrets({ serviceName: 'notification-service' });
   const port = parseInt(process.env.PORT || '4004', 10);
   const grpcPort = parseInt(process.env.GRPC_PORT || '50054', 10);
   await rabbitmq.connect();
@@ -37,6 +40,7 @@ async function bootstrap() {
   const shutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    markServerShuttingDown();
     logger.info(`Received ${signal}. Gracefully shutting down notification-service...`);
 
     const forceTimer = setTimeout(() => {
@@ -62,6 +66,7 @@ async function bootstrap() {
 
       await rabbitmq.close();
       await dbPool.close();
+      await shutdownTelemetry('notification-service');
 
       logger.info("notification-service shut down cleanly");
       clearTimeout(forceTimer);

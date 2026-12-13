@@ -1,15 +1,16 @@
-import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
+import { Request, Response, NextFunction } from 'express';
 
 export interface RequestContext {
   correlationId: string;
-  userId?: string;
-  userRole?: string;
-  userEmail?: string;
-  tenantId?: string;
+  requestStartTime: number;
+  tenantId: string;
   tenantSlug?: string;
   tenantVerified?: boolean;
   authMethod?: string;
+  traceId: string;
+  spanId: string;
+  traceparent: string;
 }
 
 declare global {
@@ -20,37 +21,40 @@ declare global {
   }
 }
 
+const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/i;
+
+export function parseOrCreateTraceContext(header?: string): {
+  traceId: string;
+  spanId: string;
+  traceparent: string;
+} {
+  const spanId = crypto.randomBytes(8).toString('hex');
+  const match = header ? TRACEPARENT_RE.exec(header.trim()) : null;
+  const traceId = match ? match[1].toLowerCase() : crypto.randomBytes(16).toString('hex');
+  const traceparent = `00-${traceId}-${spanId}-01`;
+  return { traceId, spanId, traceparent };
+}
+
 export function correlationIdMiddleware(req: Request, res: Response, next: NextFunction): void {
-  const correlationId = (req.header('x-correlation-id') || req.header('x-request-id') || crypto.randomUUID()) as string;
-  const userId = req.header('x-user-id') as string | undefined;
-  const userRole = req.header('x-user-role') as string | undefined;
-  const userEmail = req.header('x-user-email') as string | undefined;
-
-  const tenantHeader = (process.env.TENANT_HEADER || 'x-tenant-id').toLowerCase();
-  const tenantSlugHeader = (process.env.TENANT_SLUG_HEADER || 'x-tenant-slug').toLowerCase();
-  const defaultTenantId = process.env.DEFAULT_TENANT_ID || 'default';
-  const multiTenancyEnabled = process.env.MULTI_TENANCY_ENABLED !== 'false';
-
-  const tenantId = multiTenancyEnabled
-    ? ((req.header(tenantHeader) || defaultTenantId) as string)
-    : defaultTenantId;
-  const tenantSlug = req.header(tenantSlugHeader) as string | undefined;
-  const tenantVerified = req.header('x-tenant-verified') === 'true';
-  const authMethod = req.header('x-auth-method') as string | undefined;
+  const correlationId =
+    (req.header('x-correlation-id') || req.header('x-request-id') || '').trim() || crypto.randomUUID();
+  const tenantId = (req.header('x-tenant-id') || '').trim() || 'default';
+  const trace = parseOrCreateTraceContext(req.header('traceparent'));
 
   req.context = {
     correlationId,
-    userId,
-    userRole,
-    userEmail,
+    requestStartTime: Date.now(),
     tenantId,
-    tenantSlug,
-    tenantVerified,
-    authMethod
+    tenantVerified: false,
+    traceId: trace.traceId,
+    spanId: trace.spanId,
+    traceparent: trace.traceparent
   };
 
   res.setHeader('x-correlation-id', correlationId);
   res.setHeader('x-request-id', correlationId);
   res.setHeader('x-tenant-id', tenantId);
+  res.setHeader('traceparent', trace.traceparent);
+
   next();
 }

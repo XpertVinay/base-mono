@@ -9,6 +9,7 @@ import {
   GetTransactionByIdQuery
 } from '../application/use-cases/transaction.use-cases.js';
 import { logger } from '../shared/infrastructure/logger.js';
+import { withGrpcAuth } from '../shared/infrastructure/grpc-auth.interceptor.js';
 import { invokeExpressApp } from './express-grpc-bridge.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -37,7 +38,7 @@ export function startTransactionGrpcServer(
 
   const server = new grpc.Server();
 
-  server.addService(transactionProto.TransactionService.service, {
+  server.addService(transactionProto.TransactionService.service, withGrpcAuth({
     InitiatePayment: async (call: any, callback: any) => {
       const requestId = `grpc-txn-${Date.now()}`;
       try {
@@ -204,7 +205,7 @@ export function startTransactionGrpcServer(
         });
       }
     }
-  });
+  }, { publicMethods: ['HealthCheck'] }));
 
   server.bindAsync(
     `0.0.0.0:${port}`,

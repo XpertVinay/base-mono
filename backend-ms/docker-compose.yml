@@ -1,23 +1,136 @@
-version: '3.8'
+# Enterprise Multi-Tenant Microservices Hub — Hardened Production-Parity Compose Stack
+# Network topology:
+#   - Only api-gateway (:4000), prometheus (:9090), and grafana (:${GRAFANA_PORT:-3002}) bind host ports.
+#   - Postgres, PgBouncer, db-migrator, Redis, RabbitMQ, and all 13 domain services run isolated on `microservices-net`.
+#   - Gateway -> service ingress defaults to pooled HTTP/1.1/HTTP/2 keep-alive (`GATEWAY_UPSTREAM_TRANSPORT=http2`);
+#     inter-service calls (`order -> inventory`, `transaction -> config`, `ai -> notification/search`) use gRPC.
+
+x-service-common: &service-common
+  NODE_ENV: ${NODE_ENV:-production}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  AUTO_MIGRATE: "false"
+  MULTI_TENANCY_ENABLED: ${MULTI_TENANCY_ENABLED:-true}
+  MULTI_TENANCY_MODE: ${MULTI_TENANCY_MODE:-strict}
+  DB_HOST: pgbouncer
+  DB_PORT: "6432"
+  DB_NAME: ${DB_NAME:-microservices_db}
+  DB_PASSWORD: ${SVC_DB_PASSWORD:?Set SVC_DB_PASSWORD in .env}
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+  REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379
+  RABBITMQ_URL: amqp://${RABBITMQ_USER:-ms_broker}:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}@rabbitmq:5672
+  INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:?Set INTERNAL_SERVICE_SECRET in .env}
+  GATEWAY_HMAC_SECRET: ${GATEWAY_HMAC_SECRET:?Set GATEWAY_HMAC_SECRET in .env}
+  REQUIRE_GATEWAY_HMAC: ${REQUIRE_GATEWAY_HMAC:-true}
+  GATEWAY_SIGNATURE_MAX_AGE_MS: ${GATEWAY_SIGNATURE_MAX_AGE_MS:-30000}
+  JWT_ALGORITHM: ${JWT_ALGORITHM:-RS256}
+  JWT_KEY_ID: ${JWT_KEY_ID:-key-rs256-1}
+  JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:?Set JWT_PUBLIC_KEY in .env}
+  IAM_JWKS_URL: http://iam-service:4001/.well-known/jwks.json
+  CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000,http://localhost:5174,http://127.0.0.1:3000,http://127.0.0.1:5174}
+  CSRF_SECRET: ${CSRF_SECRET:?Set CSRF_SECRET in .env}
+  DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:?Set DATA_ENCRYPTION_KEY in .env}
+  HASH_SALT: ${HASH_SALT:?Set HASH_SALT in .env}
+  OTEL_ENABLED: ${OTEL_ENABLED:-true}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  READINESS_CHECK_DEPS: ${READINESS_CHECK_DEPS:-true}
+
+x-domain-depends-on: &domain-depends-on
+  pgbouncer:
+    condition: service_healthy
+  db-migrator:
+    condition: service_completed_successfully
+  redis:
+    condition: service_healthy
+  rabbitmq:
+    condition: service_healthy
 
 services:
+  # ============================================================================
+  # Platform Infrastructure Tier (Internal Network Only)
+  # ============================================================================
   postgres:
     image: postgres:16-alpine
     container_name: ms-postgres
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     environment:
       POSTGRES_USER: ${DB_USER:-postgres}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
       POSTGRES_DB: ${DB_NAME:-microservices_db}
-    ports:
-      - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+      - ./init-db.sql:/docker-entrypoint-initdb.d/01-init-db.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-microservices_db}"]
       interval: 5s
       timeout: 5s
+      retries: 10
+    networks:
+      - microservices-net
+
+  db-migrator:
+    image: postgres:16-alpine
+    container_name: ms-db-migrator
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-microservices_db}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      SVC_DB_PASSWORD: ${SVC_DB_PASSWORD:?Set SVC_DB_PASSWORD in .env}
+    volumes:
+      - ./infrastructure/migrator/migrate.sh:/migrate.sh:ro
+      - ./init-db.sql:/migrations-root/init-db.sql:ro
+      - ./services:/migrations-services:ro
+    entrypoint: ["sh", "/migrate.sh"]
+    networks:
+      - microservices-net
+
+  pgbouncer:
+    build:
+      context: ./infrastructure/pgbouncer
+      dockerfile: Dockerfile
+    container_name: ms-pgbouncer
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-migrator:
+        condition: service_completed_successfully
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-microservices_db}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      SVC_DB_PASSWORD: ${SVC_DB_PASSWORD:?Set SVC_DB_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "6432"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - microservices-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: ms-redis
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes --save 60 1"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
       retries: 5
     networks:
       - microservices-net
@@ -26,92 +139,46 @@ services:
     image: rabbitmq:3-management-alpine
     container_name: ms-rabbitmq
     restart: unless-stopped
-    ports:
-      - "5672:5672"
-      - "15672:15672"
     environment:
-      RABBITMQ_DEFAULT_USER: guest
-      RABBITMQ_DEFAULT_PASS: guest
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-ms_broker}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "check_port_connectivity"]
-      interval: 5s
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 10
     networks:
       - microservices-net
 
-  api-gateway:
-    build:
-      context: ./services/api-gateway
-      dockerfile: Dockerfile
-    container_name: ms-api-gateway
-    restart: unless-stopped
-    ports:
-      - "4000:4000"
-    environment:
-      NODE_ENV: production
-      PORT: 4000
-      IAM_SERVICE_URL: http://iam-service:4001
-      IAM_GRPC_URL: iam-service:50051
-      ASSET_SERVICE_URL: http://asset-service:4002
-      ASSET_GRPC_URL: asset-service:50052
-      CONFIG_SERVICE_URL: http://config-service:4003
-      CONFIG_GRPC_URL: config-service:50053
-      NOTIFICATION_SERVICE_URL: http://notification-service:4004
-      NOTIFICATION_GRPC_URL: notification-service:50054
-      SCHEDULER_SERVICE_URL: http://scheduler-service:4005
-      SCHEDULER_GRPC_URL: scheduler-service:50055
-      ORDER_SERVICE_URL: http://order-service:4006
-      ORDER_GRPC_URL: order-service:50056
-      TRANSACTION_SERVICE_URL: http://transaction-service:4007
-      TRANSACTION_GRPC_URL: transaction-service:50057
-      SEARCH_SERVICE_URL: http://search-service:4008
-      SEARCH_GRPC_URL: search-service:50058
-      INVENTORY_SERVICE_URL: http://inventory-service:4009
-      INVENTORY_GRPC_URL: inventory-service:50059
-      AUDIT_SERVICE_URL: http://audit-service:4011
-      AUDIT_GRPC_URL: audit-service:50061
-      AI_SERVICE_URL: http://ai-service:4010
-      AI_GRPC_URL: ai-service:50060
-      ORGANIZATION_SERVICE_URL: http://organization-service:4012
-      ORGANIZATION_GRPC_URL: organization-service:50062
-      RBAC_SERVICE_URL: http://rbac-service:4013
-      RBAC_GRPC_URL: rbac-service:50063
-    depends_on:
-      - iam-service
-      - config-service
-      - order-service
-      - audit-service
-      - ai-service
-      - organization-service
-      - rbac-service
-    networks:
-      - microservices-net
-
+  # ============================================================================
+  # Autonomous Domain Microservices (Internal Network Only — gRPC + HTTP/2)
+  # ============================================================================
   iam-service:
     build:
       context: ./services/iam-service
       dockerfile: Dockerfile
     container_name: ms-iam-service
     restart: unless-stopped
-    ports:
-      - "4001:4001"
-      - "50051:50051"
     environment:
-      NODE_ENV: production
-      PORT: 4001
-      GRPC_PORT: 50051
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: microservices_db
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      <<: *service-common
+      SERVICE_NAME: iam-service
+      PORT: "4001"
+      GRPC_PORT: "50051"
+      DB_USER: svc_iam
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?Set JWT_PRIVATE_KEY in .env}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-3600}
+      OIDC_ENCRYPTION_KEY: ${OIDC_ENCRYPTION_KEY:?Set OIDC_ENCRYPTION_KEY in .env}
+      OUTBOX_RELAY_ENABLED: "true"
     depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
+      <<: *domain-depends-on
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4001/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
       - microservices-net
 
@@ -121,20 +188,20 @@ services:
       dockerfile: Dockerfile
     container_name: ms-asset-service
     restart: unless-stopped
-    ports:
-      - "4002:4002"
     environment:
-      NODE_ENV: production
-      PORT: 4002
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: microservices_db
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      <<: *service-common
+      SERVICE_NAME: asset-service
+      PORT: "4002"
+      GRPC_PORT: "50052"
+      DB_USER: svc_asset
     depends_on:
-      postgres:
-        condition: service_healthy
+      <<: *domain-depends-on
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4002/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
       - microservices-net
 
@@ -144,22 +211,20 @@ services:
       dockerfile: Dockerfile
     container_name: ms-config-service
     restart: unless-stopped
-    ports:
-      - "4003:4003"
-      - "50053:50053"
     environment:
-      NODE_ENV: production
-      PORT: 4003
-      GRPC_PORT: 50053
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: microservices_db
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      <<: *service-common
+      SERVICE_NAME: config-service
+      PORT: "4003"
+      GRPC_PORT: "50053"
+      DB_USER: svc_config
     depends_on:
-      postgres:
-        condition: service_healthy
+      <<: *domain-depends-on
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4003/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
       - microservices-net
 
@@ -169,22 +234,20 @@ services:
       dockerfile: Dockerfile
     container_name: ms-notification-service
     restart: unless-stopped
-    ports:
-      - "4004:4004"
     environment:
-      NODE_ENV: production
-      PORT: 4004
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: microservices_db
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      <<: *service-common
+      SERVICE_NAME: notification-service
+      PORT: "4004"
+      GRPC_PORT: "50054"
+      DB_USER: svc_notification
     depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
+      <<: *domain-depends-on
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4004/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
       - microservices-net
 
@@ -194,20 +257,21 @@ services:
       dockerfile: Dockerfile
     container_name: ms-scheduler-service
     restart: unless-stopped
-    ports:
-      - "4005:4005"
     environment:
-      NODE_ENV: production
-      PORT: 4005
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: microservices_db
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      <<: *service-common
+      SERVICE_NAME: scheduler-service
+      PORT: "4005"
+      GRPC_PORT: "50055"
+      DB_USER: svc_scheduler
+      OUTBOX_RELAY_ENABLED: "true"
     depends_on:
-      postgres:
-        condition: service_healthy
+      <<: *domain-depends-on
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4005/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
       - microservices-net
 
@@ -217,25 +281,22 @@ services:
       dockerfile: Dockerfile
     container_name: ms-order-service
     restart: unless-stopped
-    ports:
-      - "4006:4006"
     environment:
-      NODE_ENV: production
-      PORT: 4006
+      <<: *service-common
+      SERVICE_NAME: order-service
+      PORT: "4006"
+      GRPC_PORT: "50056"
+      DB_USER: svc_orders
       INVENTORY_GRPC_URL: inventory-service:50059
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: microservices_db
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      OUTBOX_RELAY_ENABLED: "true"
     depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
-      inventory-service:
-        condition: service_started
+      <<: *domain-depends-on
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4006/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
       - microservices-net
 
@@ -245,26 +306,22 @@ services:
       dockerfile: Dockerfile
     container_name: ms-transaction-service
     restart: unless-stopped
-    ports:
-      - "4007:4007"
     environment:
-      NODE_ENV: production
-      PORT: 4007
+      <<: *service-common
+      SERVICE_NAME: transaction-service
+      PORT: "4007"
+      GRPC_PORT: "50057"
+      DB_USER: svc_transactions
       CONFIG_GRPC_URL: config-service:50053
-      DEFAULT_PAYMENT_GATEWAY: STRIPE
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: microservices_db
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      OUTBOX_RELAY_ENABLED: "true"
     depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
-      config-service:
-        condition: service_started
+      <<: *domain-depends-on
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4007/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
       - microservices-net
 
@@ -274,22 +331,20 @@ services:
       dockerfile: Dockerfile
     container_name: ms-search-service
     restart: unless-stopped
-    ports:
-      - "4008:4008"
     environment:
-      NODE_ENV: production
-      PORT: 4008
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: microservices_db
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      <<: *service-common
+      SERVICE_NAME: search-service
+      PORT: "4008"
+      GRPC_PORT: "50058"
+      DB_USER: svc_search
     depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
+      <<: *domain-depends-on
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4008/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
       - microservices-net
 
@@ -299,52 +354,20 @@ services:
       dockerfile: Dockerfile
     container_name: ms-inventory-service
     restart: unless-stopped
-    ports:
-      - "4009:4009"
-      - "50059:50059"
     environment:
-      NODE_ENV: production
-      PORT: 4009
-      GRPC_PORT: 50059
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: microservices_db
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      <<: *service-common
+      SERVICE_NAME: inventory-service
+      PORT: "4009"
+      GRPC_PORT: "50059"
+      DB_USER: svc_inventory
     depends_on:
-      postgres:
-        condition: service_healthy
-    networks:
-      - microservices-net
-
-  audit-service:
-    build:
-      context: ./services/audit-service
-      dockerfile: Dockerfile
-    container_name: ms-audit-service
-    restart: unless-stopped
-    ports:
-      - "4011:4011"
-      - "50061:50061"
-    environment:
-      NODE_ENV: production
-      PORT: 4011
-      GRPC_PORT: 50061
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: microservices_db
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
-      ENABLE_CLOUDWATCH: "false"
-      ENABLE_PROMETHEUS: "true"
-      ENABLE_GRAFANA: "true"
-    depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
+      <<: *domain-depends-on
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4009/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
       - microservices-net
 
@@ -354,32 +377,51 @@ services:
       dockerfile: Dockerfile
     container_name: ms-ai-service
     restart: unless-stopped
-    ports:
-      - "4010:4010"
-      - "50060:50060"
     environment:
-      NODE_ENV: production
-      PORT: 4010
-      GRPC_PORT: 50060
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: microservices_db
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      <<: *service-common
+      SERVICE_NAME: ai-service
+      PORT: "4010"
+      GRPC_PORT: "50060"
+      DB_USER: svc_ai
+      MCP_ENCRYPTION_KEY: ${MCP_ENCRYPTION_KEY:?Set MCP_ENCRYPTION_KEY in .env}
+      MCP_DB_HOST: pgbouncer
+      MCP_DB_PORT: "6432"
+      MCP_DB_NAME: ${DB_NAME:-microservices_db}
+      MCP_DB_USER: svc_ai_ro
+      MCP_DB_PASSWORD: ${SVC_DB_PASSWORD:?Set SVC_DB_PASSWORD in .env}
       NOTIFICATION_GRPC_URL: notification-service:50054
       SEARCH_GRPC_URL: search-service:50058
-      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-dev-internal-service-secret-token-32-chars}
-      MCP_ENCRYPTION_KEY: ${MCP_ENCRYPTION_KEY:-dev-mcp-encryption-secret-key-32-chars}
     depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
-      notification-service:
-        condition: service_started
-      search-service:
-        condition: service_started
+      <<: *domain-depends-on
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4010/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - microservices-net
+
+  audit-service:
+    build:
+      context: ./services/audit-service
+      dockerfile: Dockerfile
+    container_name: ms-audit-service
+    restart: unless-stopped
+    environment:
+      <<: *service-common
+      SERVICE_NAME: audit-service
+      PORT: "4011"
+      GRPC_PORT: "50061"
+      DB_USER: svc_audit
+    depends_on:
+      <<: *domain-depends-on
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4011/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
       - microservices-net
 
@@ -389,27 +431,21 @@ services:
       dockerfile: Dockerfile
     container_name: ms-organization-service
     restart: unless-stopped
-    ports:
-      - "4012:4012"
-      - "50062:50062"
     environment:
-      NODE_ENV: production
-      PORT: 4012
-      GRPC_PORT: 50062
-      MULTI_TENANCY_ENABLED: ${MULTI_TENANCY_ENABLED:-true}
-      MULTI_TENANCY_MODE: ${MULTI_TENANCY_MODE:-optional}
-      DEFAULT_TENANT_ID: ${DEFAULT_TENANT_ID:-default}
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: microservices_db
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      <<: *service-common
+      SERVICE_NAME: organization-service
+      PORT: "4012"
+      GRPC_PORT: "50062"
+      DB_USER: svc_organizations
+      OUTBOX_RELAY_ENABLED: "true"
     depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
+      <<: *domain-depends-on
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4012/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
       - microservices-net
 
@@ -419,30 +455,107 @@ services:
       dockerfile: Dockerfile
     container_name: ms-rbac-service
     restart: unless-stopped
-    ports:
-      - "4013:4013"
-      - "50063:50063"
     environment:
-      NODE_ENV: production
-      PORT: 4013
-      GRPC_PORT: 50063
-      MULTI_TENANCY_ENABLED: ${MULTI_TENANCY_ENABLED:-true}
-      MULTI_TENANCY_MODE: ${MULTI_TENANCY_MODE:-optional}
-      DEFAULT_TENANT_ID: ${DEFAULT_TENANT_ID:-default}
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: microservices_db
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      <<: *service-common
+      SERVICE_NAME: rbac-service
+      PORT: "4013"
+      GRPC_PORT: "50063"
+      DB_USER: svc_rbac
+      OUTBOX_RELAY_ENABLED: "true"
     depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
+      <<: *domain-depends-on
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4013/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
       - microservices-net
 
+  # ============================================================================
+  # API Gateway (Single External Ingress Port 4000)
+  # ============================================================================
+  api-gateway:
+    build:
+      context: ./services/api-gateway
+      dockerfile: Dockerfile
+    container_name: ms-api-gateway
+    restart: unless-stopped
+    ports:
+      - "4000:4000"
+    environment:
+      <<: *service-common
+      SERVICE_NAME: api-gateway
+      PORT: "4000"
+      GATEWAY_UPSTREAM_TRANSPORT: ${GATEWAY_UPSTREAM_TRANSPORT:-http2}
+      IAM_SERVICE_URL: http://iam-service:4001
+      ASSET_SERVICE_URL: http://asset-service:4002
+      CONFIG_SERVICE_URL: http://config-service:4003
+      NOTIFICATION_SERVICE_URL: http://notification-service:4004
+      SCHEDULER_SERVICE_URL: http://scheduler-service:4005
+      ORDER_SERVICE_URL: http://order-service:4006
+      TRANSACTION_SERVICE_URL: http://transaction-service:4007
+      SEARCH_SERVICE_URL: http://search-service:4008
+      INVENTORY_SERVICE_URL: http://inventory-service:4009
+      AI_SERVICE_URL: http://ai-service:4010
+      AUDIT_SERVICE_URL: http://audit-service:4011
+      ORGANIZATION_SERVICE_URL: http://organization-service:4012
+      RBAC_SERVICE_URL: http://rbac-service:4013
+      IAM_GRPC_URL: iam-service:50051
+      ASSET_GRPC_URL: asset-service:50052
+      CONFIG_GRPC_URL: config-service:50053
+      NOTIFICATION_GRPC_URL: notification-service:50054
+      SCHEDULER_GRPC_URL: scheduler-service:50055
+      ORDER_GRPC_URL: order-service:50056
+      TRANSACTION_GRPC_URL: transaction-service:50057
+      SEARCH_GRPC_URL: search-service:50058
+      INVENTORY_GRPC_URL: inventory-service:50059
+      AI_GRPC_URL: ai-service:50060
+      AUDIT_GRPC_URL: audit-service:50061
+      ORGANIZATION_GRPC_URL: organization-service:50062
+      RBAC_GRPC_URL: rbac-service:50063
+    depends_on:
+      redis:
+        condition: service_healthy
+      iam-service:
+        condition: service_healthy
+      asset-service:
+        condition: service_healthy
+      config-service:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+      scheduler-service:
+        condition: service_healthy
+      order-service:
+        condition: service_healthy
+      transaction-service:
+        condition: service_healthy
+      search-service:
+        condition: service_healthy
+      inventory-service:
+        condition: service_healthy
+      ai-service:
+        condition: service_healthy
+      audit-service:
+        condition: service_healthy
+      organization-service:
+        condition: service_healthy
+      rbac-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - microservices-net
+
+  # ============================================================================
+  # Observability Stack
+  # ============================================================================
   prometheus:
     image: prom/prometheus:v2.49.1
     container_name: ms-prometheus
@@ -450,12 +563,15 @@ services:
     ports:
       - "9090:9090"
     volumes:
-      - ./observability/prometheus:/etc/prometheus
+      - ./observability/prometheus:/etc/prometheus:ro
       - prometheus-data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.retention.time=15d'
       - '--web.enable-lifecycle'
+    depends_on:
+      api-gateway:
+        condition: service_healthy
     networks:
       - microservices-net
 
@@ -464,18 +580,17 @@ services:
     container_name: ms-grafana
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "${GRAFANA_PORT:-3002}:3000"
     environment:
-      - GF_SECURITY_ADMIN_USER=admin
-      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:?Set GRAFANA_PASSWORD in .env}
       - GF_USERS_ALLOW_SIGN_UP=false
-      - GF_AUTH_ANONYMOUS_ENABLED=true
-      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+      - GF_AUTH_ANONYMOUS_ENABLED=${GRAFANA_ANONYMOUS_ENABLED:-false}
       - GF_SECURITY_ALLOW_EMBEDDING=true
     volumes:
       - grafana-data:/var/lib/grafana
-      - ./observability/grafana/provisioning:/etc/grafana/provisioning
-      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       - prometheus
     networks:
@@ -487,5 +602,7 @@ networks:
 
 volumes:
   pgdata:
+  redis-data:
+  rabbitmq-data:
   prometheus-data:
   grafana-data:

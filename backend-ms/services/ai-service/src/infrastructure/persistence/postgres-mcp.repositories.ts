@@ -9,82 +9,93 @@ import { createBuiltinProviders } from '../providers/builtin-providers.seed.js';
 
 export class PostgresMcpProviderRepository implements IMcpProviderRepository {
   async save(provider: McpProvider): Promise<void> {
-    await dbPool.query(
-      `INSERT INTO ai.mcp_providers (
-        id, tenant_id, slug, name, category, transport_type, endpoint_url, command, args,
-        auth_type, credentials_encrypted, config, capabilities, is_builtin, is_enabled,
-        health_status, last_synced_at, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
-      ON CONFLICT (id) DO UPDATE SET
-        name = EXCLUDED.name,
-        category = EXCLUDED.category,
-        transport_type = EXCLUDED.transport_type,
-        endpoint_url = EXCLUDED.endpoint_url,
-        command = EXCLUDED.command,
-        args = EXCLUDED.args,
-        auth_type = EXCLUDED.auth_type,
-        credentials_encrypted = COALESCE(EXCLUDED.credentials_encrypted, ai.mcp_providers.credentials_encrypted),
-        config = EXCLUDED.config,
-        capabilities = EXCLUDED.capabilities,
-        is_enabled = EXCLUDED.is_enabled,
-        health_status = EXCLUDED.health_status,
-        last_synced_at = EXCLUDED.last_synced_at,
-        updated_at = EXCLUDED.updated_at`,
-      [
-        provider.id,
-        provider.tenantId,
-        provider.slug,
-        provider.name,
-        provider.category,
-        provider.transportType,
-        provider.endpointUrl || null,
-        provider.command || null,
-        JSON.stringify(provider.args || []),
-        provider.authType,
-        provider.credentialsEncrypted || null,
-        JSON.stringify(provider.config || {}),
-        JSON.stringify(provider.capabilities || {}),
-        provider.isBuiltin,
-        provider.isEnabled,
-        provider.healthStatus,
-        provider.lastSyncedAt || null,
-        provider.createdAt,
-        provider.updatedAt
-      ]
-    );
+    const tid = provider.tenantId || 'default';
+    await dbPool.withTenantContext(tid, async (client) => {
+      await client.query(
+        `INSERT INTO ai.mcp_providers (
+          id, tenant_id, slug, name, category, transport_type, endpoint_url, command, args,
+          auth_type, credentials_encrypted, config, capabilities, is_builtin, is_enabled,
+          health_status, last_synced_at, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+        ON CONFLICT (id) DO UPDATE SET
+          name = EXCLUDED.name,
+          category = EXCLUDED.category,
+          transport_type = EXCLUDED.transport_type,
+          endpoint_url = EXCLUDED.endpoint_url,
+          command = EXCLUDED.command,
+          args = EXCLUDED.args,
+          auth_type = EXCLUDED.auth_type,
+          credentials_encrypted = COALESCE(EXCLUDED.credentials_encrypted, ai.mcp_providers.credentials_encrypted),
+          config = EXCLUDED.config,
+          capabilities = EXCLUDED.capabilities,
+          is_enabled = EXCLUDED.is_enabled,
+          health_status = EXCLUDED.health_status,
+          last_synced_at = EXCLUDED.last_synced_at,
+          updated_at = EXCLUDED.updated_at
+        WHERE ai.mcp_providers.tenant_id = EXCLUDED.tenant_id`,
+        [
+          provider.id,
+          tid,
+          provider.slug,
+          provider.name,
+          provider.category,
+          provider.transportType,
+          provider.endpointUrl || null,
+          provider.command || null,
+          JSON.stringify(provider.args || []),
+          provider.authType,
+          provider.credentialsEncrypted || null,
+          JSON.stringify(provider.config || {}),
+          JSON.stringify(provider.capabilities || {}),
+          provider.isBuiltin,
+          provider.isEnabled,
+          provider.healthStatus,
+          provider.lastSyncedAt || null,
+          provider.createdAt,
+          provider.updatedAt
+        ]
+      );
+    });
   }
 
   async findById(id: string, tenantId: string): Promise<McpProvider | null> {
-    const res = await dbPool.query(
-      `SELECT * FROM ai.mcp_providers WHERE id = $1 AND (tenant_id = $2 OR (is_builtin = TRUE AND tenant_id = 'default'))`,
-      [id, tenantId]
-    );
-    if (res.rows.length > 0) {
-      return this.mapToDomain(res.rows[0]);
-    }
-    const builtin = createBuiltinProviders(tenantId).find(b => b.id === id || b.id === `builtin-${id.split('-')[1]}-${tenantId}`);
-    return builtin || null;
+    const tid = tenantId || 'default';
+    return dbPool.withTenantContext(tid, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM ai.mcp_providers WHERE id = $1 AND (tenant_id = $2 OR (is_builtin = TRUE AND tenant_id = 'default'))`,
+        [id, tid]
+      );
+      if (res.rows.length > 0) {
+        return this.mapToDomain(res.rows[0]);
+      }
+      const builtin = createBuiltinProviders(tid).find(b => b.id === id || b.id === `builtin-${id.split('-')[1]}-${tid}`);
+      return builtin || null;
+    }, { readOnly: true });
   }
 
   async findBySlug(slug: string, tenantId: string): Promise<McpProvider | null> {
     const normalized = slug.trim().toLowerCase();
-    const res = await dbPool.query(
-      `SELECT * FROM ai.mcp_providers
-       WHERE slug = $1 AND (tenant_id = $2 OR (is_builtin = TRUE AND tenant_id = 'default'))
-       ORDER BY CASE WHEN tenant_id = $2 THEN 0 ELSE 1 END
-       LIMIT 1`,
-      [normalized, tenantId]
-    );
-    if (res.rows.length > 0) {
-      return this.mapToDomain(res.rows[0]);
-    }
-    const builtin = createBuiltinProviders(tenantId).find(b => b.slug === normalized);
-    return builtin || null;
+    const tid = tenantId || 'default';
+    return dbPool.withTenantContext(tid, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM ai.mcp_providers
+         WHERE slug = $1 AND (tenant_id = $2 OR (is_builtin = TRUE AND tenant_id = 'default'))
+         ORDER BY CASE WHEN tenant_id = $2 THEN 0 ELSE 1 END
+         LIMIT 1`,
+        [normalized, tid]
+      );
+      if (res.rows.length > 0) {
+        return this.mapToDomain(res.rows[0]);
+      }
+      const builtin = createBuiltinProviders(tid).find(b => b.slug === normalized);
+      return builtin || null;
+    }, { readOnly: true });
   }
 
   async list(filter: McpProviderFilter): Promise<McpProvider[]> {
+    const tid = filter.tenantId || 'default';
     const conditions: string[] = [`(tenant_id = $1 OR (is_builtin = TRUE AND tenant_id = 'default'))`];
-    const params: any[] = [filter.tenantId];
+    const params: any[] = [tid];
 
     if (filter.category) {
       params.push(filter.category);
@@ -97,30 +108,35 @@ export class PostgresMcpProviderRepository implements IMcpProviderRepository {
       conditions.push(`is_builtin = FALSE`);
     }
 
-    const res = await dbPool.query(
-      `SELECT * FROM ai.mcp_providers WHERE ${conditions.join(' AND ')} ORDER BY is_builtin DESC, created_at ASC`,
-      params
-    );
+    return dbPool.withTenantContext(tid, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM ai.mcp_providers WHERE ${conditions.join(' AND ')} ORDER BY is_builtin DESC, created_at ASC`,
+        params
+      );
 
-    const rows = res.rows.map(r => this.mapToDomain(r));
-    if (filter.includeBuiltin !== false) {
-      const existingSlugs = new Set(rows.map(r => r.slug));
-      for (const b of createBuiltinProviders(filter.tenantId)) {
-        if (existingSlugs.has(b.slug)) continue;
-        if (filter.category && b.category !== filter.category) continue;
-        if (filter.enabledOnly && !b.isEnabled) continue;
-        rows.unshift(b);
+      const rows = res.rows.map(r => this.mapToDomain(r));
+      if (filter.includeBuiltin !== false) {
+        const existingSlugs = new Set(rows.map(r => r.slug));
+        for (const b of createBuiltinProviders(tid)) {
+          if (existingSlugs.has(b.slug)) continue;
+          if (filter.category && b.category !== filter.category) continue;
+          if (filter.enabledOnly && !b.isEnabled) continue;
+          rows.unshift(b);
+        }
       }
-    }
-    return rows;
+      return rows;
+    }, { readOnly: true });
   }
 
   async delete(id: string, tenantId: string): Promise<boolean> {
-    const res = await dbPool.query(
-      `DELETE FROM ai.mcp_providers WHERE id = $1 AND tenant_id = $2 AND is_builtin = FALSE`,
-      [id, tenantId]
-    );
-    return (res.rowCount || 0) > 0;
+    const tid = tenantId || 'default';
+    return dbPool.withTenantContext(tid, async (client) => {
+      const res = await client.query(
+        `DELETE FROM ai.mcp_providers WHERE id = $1 AND tenant_id = $2 AND is_builtin = FALSE`,
+        [id, tid]
+      );
+      return (res.rowCount || 0) > 0;
+    });
   }
 
   private mapToDomain(row: any): McpProvider {
@@ -180,24 +196,31 @@ export class PostgresMcpToolRepository implements IMcpToolRepository {
   }
 
   async findByQualifiedName(qualifiedName: string, tenantId: string): Promise<McpToolDefinition | null> {
-    const res = await dbPool.query(
-      `SELECT * FROM ai.mcp_tools WHERE qualified_name = $1 AND tenant_id = $2 LIMIT 1`,
-      [qualifiedName, tenantId]
-    );
-    return res.rows.length > 0 ? this.mapToDomain(res.rows[0]) : null;
+    const tid = tenantId || 'default';
+    return dbPool.withTenantContext(tid, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM ai.mcp_tools WHERE qualified_name = $1 AND tenant_id = $2 LIMIT 1`,
+        [qualifiedName, tid]
+      );
+      return res.rows.length > 0 ? this.mapToDomain(res.rows[0]) : null;
+    }, { readOnly: true });
   }
 
   async findByProviderAndName(providerSlug: string, toolName: string, tenantId: string): Promise<McpToolDefinition | null> {
-    const res = await dbPool.query(
-      `SELECT * FROM ai.mcp_tools WHERE provider_slug = $1 AND tool_name = $2 AND tenant_id = $3 LIMIT 1`,
-      [providerSlug, toolName, tenantId]
-    );
-    return res.rows.length > 0 ? this.mapToDomain(res.rows[0]) : null;
+    const tid = tenantId || 'default';
+    return dbPool.withTenantContext(tid, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM ai.mcp_tools WHERE provider_slug = $1 AND tool_name = $2 AND tenant_id = $3 LIMIT 1`,
+        [providerSlug, toolName, tid]
+      );
+      return res.rows.length > 0 ? this.mapToDomain(res.rows[0]) : null;
+    }, { readOnly: true });
   }
 
   async list(filter: McpToolFilter): Promise<McpToolDefinition[]> {
+    const tid = filter.tenantId || 'default';
     const conditions: string[] = [`tenant_id = $1`];
-    const params: any[] = [filter.tenantId];
+    const params: any[] = [tid];
 
     if (filter.providerId) {
       params.push(filter.providerId);
@@ -215,15 +238,20 @@ export class PostgresMcpToolRepository implements IMcpToolRepository {
       conditions.push(`(tool_name ILIKE $${params.length} OR qualified_name ILIKE $${params.length} OR description ILIKE $${params.length})`);
     }
 
-    const res = await dbPool.query(
-      `SELECT * FROM ai.mcp_tools WHERE ${conditions.join(' AND ')} ORDER BY provider_slug, tool_name`,
-      params
-    );
-    return res.rows.map(r => this.mapToDomain(r));
+    return dbPool.withTenantContext(tid, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM ai.mcp_tools WHERE ${conditions.join(' AND ')} ORDER BY provider_slug, tool_name`,
+        params
+      );
+      return res.rows.map(r => this.mapToDomain(r));
+    }, { readOnly: true });
   }
 
   async deleteByProviderId(providerId: string, tenantId: string): Promise<void> {
-    await dbPool.query(`DELETE FROM ai.mcp_tools WHERE provider_id = $1 AND tenant_id = $2`, [providerId, tenantId]);
+    const tid = tenantId || 'default';
+    await dbPool.withTenantContext(tid, async (client) => {
+      await client.query(`DELETE FROM ai.mcp_tools WHERE provider_id = $1 AND tenant_id = $2`, [providerId, tid]);
+    });
   }
 
   private mapToDomain(row: any): McpToolDefinition {
@@ -248,33 +276,37 @@ export class PostgresMcpToolRepository implements IMcpToolRepository {
 
 export class PostgresToolInvocationRepository implements IToolInvocationRepository {
   async save(log: ToolInvocationLog): Promise<void> {
-    await dbPool.query(
-      `INSERT INTO ai.tool_invocations (
-        id, tenant_id, actor_id, provider_id, provider_slug, tool_name, category,
-        status, arguments_redacted, result_summary, error_message, duration_ms, correlation_id, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
-      [
-        log.id,
-        log.tenantId,
-        log.actorId || null,
-        log.providerId || null,
-        log.providerSlug,
-        log.toolName,
-        log.category,
-        log.status,
-        JSON.stringify(log.argumentsRedacted || {}),
-        log.resultSummary ? JSON.stringify(log.resultSummary) : null,
-        log.errorMessage || null,
-        log.durationMs,
-        log.correlationId || null,
-        log.createdAt
-      ]
-    );
+    const tid = log.tenantId || 'default';
+    await dbPool.withTenantContext(tid, async (client) => {
+      await client.query(
+        `INSERT INTO ai.tool_invocations (
+          id, tenant_id, actor_id, provider_id, provider_slug, tool_name, category,
+          status, arguments_redacted, result_summary, error_message, duration_ms, correlation_id, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+        [
+          log.id,
+          tid,
+          log.actorId || null,
+          log.providerId || null,
+          log.providerSlug,
+          log.toolName,
+          log.category,
+          log.status,
+          JSON.stringify(log.argumentsRedacted || {}),
+          log.resultSummary ? JSON.stringify(log.resultSummary) : null,
+          log.errorMessage || null,
+          log.durationMs,
+          log.correlationId || null,
+          log.createdAt
+        ]
+      );
+    });
   }
 
   async list(filter: ToolInvocationFilter): Promise<ToolInvocationLog[]> {
+    const tid = filter.tenantId || 'default';
     const conditions: string[] = [`tenant_id = $1`];
-    const params: any[] = [filter.tenantId];
+    const params: any[] = [tid];
 
     if (filter.providerSlug) {
       params.push(filter.providerSlug);
@@ -292,31 +324,33 @@ export class PostgresToolInvocationRepository implements IToolInvocationReposito
     const limit = Math.min(filter.limit || 50, 200);
     params.push(limit);
 
-    const res = await dbPool.query(
-      `SELECT * FROM ai.tool_invocations WHERE ${conditions.join(' AND ')} ORDER BY created_at DESC LIMIT $${params.length}`,
-      params
-    );
+    return dbPool.withTenantContext(tid, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM ai.tool_invocations WHERE ${conditions.join(' AND ')} ORDER BY created_at DESC LIMIT $${params.length}`,
+        params
+      );
 
-    return res.rows.map(row =>
-      ToolInvocationLog.reconstitute(
-        {
-          tenantId: row.tenant_id,
-          actorId: row.actor_id || undefined,
-          providerId: row.provider_id || undefined,
-          providerSlug: row.provider_slug,
-          toolName: row.tool_name,
-          category: row.category,
-          status: row.status,
-          argumentsRedacted: row.arguments_redacted || {},
-          resultSummary: row.result_summary || undefined,
-          errorMessage: row.error_message || undefined,
-          durationMs: Number(row.duration_ms || 0),
-          correlationId: row.correlation_id || undefined,
-          createdAt: new Date(row.created_at)
-        },
-        row.id
-      )
-    );
+      return res.rows.map(row =>
+        ToolInvocationLog.reconstitute(
+          {
+            tenantId: row.tenant_id,
+            actorId: row.actor_id || undefined,
+            providerId: row.provider_id || undefined,
+            providerSlug: row.provider_slug,
+            toolName: row.tool_name,
+            category: row.category,
+            status: row.status,
+            argumentsRedacted: row.arguments_redacted || {},
+            resultSummary: row.result_summary || undefined,
+            errorMessage: row.error_message || undefined,
+            durationMs: Number(row.duration_ms || 0),
+            correlationId: row.correlation_id || undefined,
+            createdAt: new Date(row.created_at)
+          },
+          row.id
+        )
+      );
+    }, { readOnly: true });
   }
 }
 

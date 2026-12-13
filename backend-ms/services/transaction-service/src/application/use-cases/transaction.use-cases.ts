@@ -119,17 +119,7 @@ export class CompletePaymentUseCase implements UseCase<CompletePaymentInput, Tra
       return Result.fail(err.message);
     }
 
-    if (this.repo.updateAtomic) {
-      const updated = await this.repo.updateAtomic(txn, 'PENDING');
-      if (!updated) {
-        return Result.fail('Transaction status conflict: concurrent modification');
-      }
-    } else {
-      await this.repo.update(txn);
-    }
-
-    // Publish RabbitMQ asynchronous integration event with tenant context
-    await rabbitmq.publish('transactions.transaction_completed', {
+    const completionEvent = {
       id: crypto.randomUUID(),
       eventName: 'transactions.transaction_completed',
       aggregateId: txn.id,
@@ -145,7 +135,35 @@ export class CompletePaymentUseCase implements UseCase<CompletePaymentInput, Tra
       },
       version: 1,
       tenantId: txn.tenantId
-    });
+    };
+
+    const outboxDraft = [
+      {
+        id: completionEvent.id,
+        tenantId: txn.tenantId,
+        aggregateId: txn.id,
+        routingKey: 'transactions.transaction_completed',
+        eventName: 'transactions.transaction_completed',
+        payload: completionEvent.payload,
+        version: 1
+      }
+    ];
+
+    if (this.repo.updateAtomicWithOutbox) {
+      const updated = await this.repo.updateAtomicWithOutbox(txn, 'PENDING', outboxDraft);
+      if (!updated) {
+        return Result.fail('Transaction status conflict: concurrent modification');
+      }
+    } else if (this.repo.updateAtomic) {
+      const updated = await this.repo.updateAtomic(txn, 'PENDING');
+      if (!updated) {
+        return Result.fail('Transaction status conflict: concurrent modification');
+      }
+      await rabbitmq.publish('transactions.transaction_completed', completionEvent);
+    } else {
+      await this.repo.update(txn);
+      await rabbitmq.publish('transactions.transaction_completed', completionEvent);
+    }
 
     return Result.ok({
       id: txn.id,

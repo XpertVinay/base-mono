@@ -65,7 +65,7 @@ export class ApiResponse {
         ...(isDev
           ? {
               debug: {
-                service: process.env.SERVICE_NAME || 'ai-service',
+                service: process.env.SERVICE_NAME || 'microservice',
                 env: process.env.NODE_ENV || 'development',
                 ...(options.meta?.debug || {})
               }
@@ -111,7 +111,7 @@ export class ApiResponse {
         ...(isDev
           ? {
               debug: {
-                service: process.env.SERVICE_NAME || 'ai-service',
+                service: process.env.SERVICE_NAME || 'microservice',
                 env: process.env.NODE_ENV || 'development',
                 ...(options.meta?.debug || {})
               }
@@ -123,4 +123,3 @@ export class ApiResponse {
     res.status(statusCode).json(payload);
   }
 }
-

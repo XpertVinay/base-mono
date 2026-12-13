@@ -1,6 +1,8 @@
 import { DomainIntegrationEvent } from '../../shared/infrastructure/messaging/rabbitmq.service.js';
 import { IOrderRepository } from '../../domain/repositories/order-repository.interface.js';
 import { logger } from '../../shared/infrastructure/logger.js';
+import { dbPool } from '../../shared/infrastructure/database/connection-pool.js';
+import { claimIdempotentEvent } from '../../shared/infrastructure/messaging/outbox-publisher.js';
 
 export interface TransactionCompletedPayload {
   transactionId: string;
@@ -19,6 +21,8 @@ export interface IIntegrationEventHandler<T = any> {
 
 /**
  * SRP: Dedicated handler solely responsible for marking orders PAID upon transaction success.
+ * Uses transactional idempotency (`orders.processed_events`) and rethrows transient DB errors
+ * so RabbitMQ retry queues (.retry.1 -> .retry.2 -> .retry.3 -> .dlq) can redeliver safely.
  */
 export class TransactionCompletedOrderHandler implements IIntegrationEventHandler<TransactionCompletedPayload> {
   readonly eventName = 'transactions.transaction_completed';
@@ -32,7 +36,7 @@ export class TransactionCompletedOrderHandler implements IIntegrationEventHandle
       return;
     }
 
-    const tenantId = event.tenantId || payload.tenantId;
+    const tenantId = event.tenantId || payload.tenantId || 'default';
     const order = await this.repo.findById(payload.referenceId, tenantId);
     if (!order) {
       logger.warn(`[TransactionCompletedOrderHandler] Order ${payload.referenceId} not found in tenant ${tenantId}`);
@@ -57,12 +61,29 @@ export class TransactionCompletedOrderHandler implements IIntegrationEventHandle
       return;
     }
 
-    try {
-      order.markPaid();
+    order.markPaid();
+
+    const isPostgresRepo = this.repo.constructor?.name === 'PostgresOrderRepository';
+    if (!isPostgresRepo) {
       await this.repo.update(order);
       logger.info(`[TransactionCompletedOrderHandler] Order ${order.id} marked as PAID via RabbitMQ event`);
-    } catch (err: any) {
-      logger.error(`[TransactionCompletedOrderHandler] Failed to mark order ${order.id} as PAID: ${err.message}`);
+      return;
     }
+
+    await dbPool.withTenantContext(tenantId, async (client) => {
+      const claimed = await claimIdempotentEvent(client, 'orders', event);
+      if (!claimed) {
+        logger.info(`[TransactionCompletedOrderHandler] Duplicate event ${event.id} ignored idempotently`);
+        return;
+      }
+
+      await client.query(
+        `UPDATE orders.orders
+         SET status = $2, updated_at = $3
+         WHERE id = $1 AND tenant_id = $4 AND status = 'PENDING'`,
+        [order.id, order.status, order.updatedAt, tenantId]
+      );
+      logger.info(`[TransactionCompletedOrderHandler] Order ${order.id} marked as PAID via RabbitMQ event`);
+    });
   }
 }

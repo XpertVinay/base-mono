@@ -3,6 +3,12 @@ import jwt from 'jsonwebtoken';
 import { User } from '../../domain/entities/user.entity.js';
 import { AuthTokensDto, ServiceProviderTokenDto } from '../../shared/contracts/index.js';
 import {
+  getJwtPrivateKey,
+  getJwtPublicKey,
+  getJwtSecret,
+  isProductionEnv
+} from '../../shared/infrastructure/config/secrets.config.js';
+import {
   DecodedRefreshToken,
   ITokenService,
   ServiceTokenIssueMetadata,
@@ -17,14 +23,22 @@ export class JwtTokenService implements ITokenService {
 
   constructor() {
     this.keyId = process.env.JWT_KEY_ID || 'key-rs256-1';
-    this.algorithm = process.env.JWT_ALGORITHM === 'HS256' ? 'HS256' : 'RS256';
+    const configuredAlg = process.env.JWT_ALGORITHM?.trim().toUpperCase();
+    if (isProductionEnv() && configuredAlg === 'HS256') {
+      throw new Error('FATAL SECURITY CONFIG (iam-service): HS256 JWT signing is prohibited in production');
+    }
+    this.algorithm = configuredAlg === 'HS256' ? 'HS256' : 'RS256';
 
-    const envPrivKey = process.env.JWT_PRIVATE_KEY || process.env.IAM_JWT_PRIVATE_KEY;
-    const envPubKey = process.env.JWT_PUBLIC_KEY || process.env.IAM_JWT_PUBLIC_KEY;
+    const envPrivKey = getJwtPrivateKey();
+    const envPubKey = getJwtPublicKey();
 
     if (envPrivKey && envPubKey) {
-      this.rsaPrivateKey = envPrivKey.replace(/\\n/g, '\n');
-      this.rsaPublicKey = envPubKey.replace(/\\n/g, '\n');
+      this.rsaPrivateKey = envPrivKey;
+      this.rsaPublicKey = envPubKey;
+    } else if (isProductionEnv()) {
+      throw new Error(
+        'FATAL SECURITY CONFIG (iam-service): JWT_PRIVATE_KEY and JWT_PUBLIC_KEY must be configured in production'
+      );
     } else {
       const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
         modulusLength: 2048,
@@ -44,7 +58,7 @@ export class JwtTokenService implements ITokenService {
   }
 
   private getSecret(): string {
-    return process.env.JWT_SECRET || 'dev-jwt-super-secret-key-for-iam-service-32-chars';
+    return getJwtSecret();
   }
 
   public getPublicKeyPem(): string {

@@ -64,11 +64,11 @@ groups:
           description: "Service {{ $labels.service }} is returning elevated 5xx responses over the last 2 minutes."
 
       - alert: GatewayCircuitBreakerOpen
-        expr: gateway_grpc_circuit_breaker_state == 2
+        expr: gateway_upstream_circuit_breaker_state == 2 or gateway_grpc_circuit_breaker_state == 2
         for: 30s
         labels:
           severity: critical
           category: resilience
         annotations:
           summary: "API Gateway circuit breaker OPEN for {{ $labels.target_service }}"
-          description: "Repeated downstream gRPC failures tripped the API Gateway circuit breaker for {{ $labels.target_service }}."
+          description: "Repeated downstream failures (HTTP 5xx or gRPC/transport errors) tripped the API Gateway circuit breaker for {{ $labels.target_service }}."

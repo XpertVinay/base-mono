@@ -6,12 +6,15 @@ import { dbPool } from './shared/infrastructure/database/connection-pool.js';
 import { rabbitmq } from './shared/infrastructure/messaging/rabbitmq.service.js';
 import { startSearchGrpcServer } from './grpc/search.grpc-server.js';
 import { logger } from './shared/infrastructure/logger.js';
+import { assertProductionSecrets } from './shared/infrastructure/config/secrets.config.js';
+import { markServerShuttingDown, shutdownTelemetry } from './shared/infrastructure/telemetry.js';
 
 import { SearchEventSubscriber } from './presentation/events/search-event.subscriber.js';
 import { OrderCreatedSearchProjectionHandler } from './presentation/events/order-created-projection.handler.js';
 import { UserRegisteredSearchProjectionHandler } from './presentation/events/user-registered-projection.handler.js';
 
 async function bootstrap() {
+  assertProductionSecrets({ serviceName: 'search-service' });
   const port = parseInt(process.env.PORT || '4008', 10);
   const grpcPort = parseInt(process.env.GRPC_PORT || '50058', 10);
   await rabbitmq.connect();
@@ -35,6 +38,7 @@ async function bootstrap() {
   const shutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    markServerShuttingDown();
     logger.info(`Received ${signal}. Gracefully shutting down search-service...`);
 
     const forceTimer = setTimeout(() => {
@@ -60,6 +64,7 @@ async function bootstrap() {
 
       await rabbitmq.close();
       await dbPool.close();
+      await shutdownTelemetry('search-service');
 
       logger.info("search-service shut down cleanly");
       clearTimeout(forceTimer);

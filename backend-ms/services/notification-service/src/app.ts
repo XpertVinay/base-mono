@@ -3,6 +3,13 @@ import helmet from 'helmet';
 import cors from 'cors';
 import compression from 'compression';
 import { correlationIdMiddleware } from './shared/presentation/request-context.js';
+import {
+  createLivenessHandler,
+  createReadinessHandler,
+  createTracingMiddleware
+} from './shared/infrastructure/telemetry.js';
+import { dbPool } from './shared/infrastructure/database/connection-pool.js';
+import { rabbitmq } from './shared/infrastructure/messaging/rabbitmq.service.js';
 import { tenantContextMiddleware } from './shared/presentation/tenant.middleware.js';
 import { rateLimiter } from './shared/presentation/rate-limiter.middleware.js';
 import { createServiceMetrics } from './shared/presentation/metrics.middleware.js';
@@ -40,6 +47,7 @@ export function createApp(customRepo?: INotificationRepository): {
   app.get('/metrics', metrics.metricsHandler());
   app.use(express.json({ limit: '1mb' }));
   app.use(correlationIdMiddleware);
+  app.use(createTracingMiddleware('notification-service'));
   app.use(tenantContextMiddleware());
   app.use(rateLimiter());
 
@@ -61,18 +69,19 @@ export function createApp(customRepo?: INotificationRepository): {
   );
   const router = createNotificationRouter(controller);
 
-  const healthHandler = (_req: express.Request, res: express.Response) =>
-    res.status(200).json({
-      status: 'ok',
-      service: 'notification-service',
-      timestamp: new Date().toISOString()
-    });
+  const healthHandler = createLivenessHandler('notification-service');
+  const readinessHandler = createReadinessHandler({
+    serviceName: 'notification-service',
+    checkDb: () => dbPool.checkHealth(),
+    checkBroker: () => rabbitmq.isConnected()
+  });
 
+  app.get(['/ready', '/health/ready'], readinessHandler);
   app.get(
     [
       '/health',
-      '/ready',
       '/live',
+      '/health/live',
       '/api/v1/notifications/health',
       '/api/notifications/health',
       '/api/v1/notification/health',

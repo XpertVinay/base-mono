@@ -64,7 +64,13 @@ const mimeTypeSchema = z
   });
 
 const assetParamSchema = z.object({
-  id: z.string().trim().min(1, 'Asset ID is required')
+  id: z
+    .string()
+    .trim()
+    .min(1, 'Asset ID is required')
+    .refine(val => !val.includes('\0'), {
+      message: 'Asset ID must not contain null bytes'
+    })
 });
 
 const createAssetSchema = z.object({

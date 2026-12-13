@@ -5,34 +5,39 @@ import { dbPool } from '../../shared/infrastructure/database/connection-pool.js'
 export class PostgresSearchRepository implements ISearchRepository {
   async findById(id: string, tenantId?: string): Promise<SearchDocument | null> {
     const tid = tenantId || 'default';
-    const res = await dbPool.query(
-      'SELECT id, tenant_id, document_type, title, description, metadata, created_at FROM search.search_index WHERE id = $1 AND tenant_id = $2',
-      [id, tid]
-    );
-    if (res.rows.length === 0) return null;
-    const row = res.rows[0];
-    return SearchDocument.create(row.id, {
-      tenantId: row.tenant_id,
-      documentType: row.document_type,
-      title: row.title,
-      description: row.description,
-      metadata: row.metadata,
-      createdAt: new Date(row.created_at)
-    });
+    return dbPool.withTenantContext(tid, async (client) => {
+      const res = await client.query(
+        'SELECT id, tenant_id, document_type, title, description, metadata, created_at FROM search.search_index WHERE id = $1 AND tenant_id = $2',
+        [id, tid]
+      );
+      if (res.rows.length === 0) return null;
+      const row = res.rows[0];
+      return SearchDocument.create(row.id, {
+        tenantId: row.tenant_id,
+        documentType: row.document_type,
+        title: row.title,
+        description: row.description,
+        metadata: row.metadata,
+        createdAt: new Date(row.created_at)
+      });
+    }, { readOnly: true });
   }
 
   async index(doc: SearchDocument): Promise<void> {
-    await dbPool.query(
-      `INSERT INTO search.search_index (id, tenant_id, document_type, title, description, metadata, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       ON CONFLICT (id) DO UPDATE
-       SET tenant_id = EXCLUDED.tenant_id,
-           document_type = EXCLUDED.document_type,
-           title = EXCLUDED.title,
-           description = EXCLUDED.description,
-           metadata = EXCLUDED.metadata`,
-      [doc.id, doc.tenantId, doc.documentType, doc.title, doc.description, JSON.stringify(doc.metadata || {}), doc.createdAt]
-    );
+    const tid = doc.tenantId || 'default';
+    await dbPool.withTenantContext(tid, async (client) => {
+      await client.query(
+        `INSERT INTO search.search_index (id, tenant_id, document_type, title, description, metadata, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (id) DO UPDATE
+         SET document_type = EXCLUDED.document_type,
+             title = EXCLUDED.title,
+             description = EXCLUDED.description,
+             metadata = EXCLUDED.metadata
+         WHERE search.search_index.tenant_id = EXCLUDED.tenant_id`,
+        [doc.id, tid, doc.documentType, doc.title, doc.description, JSON.stringify(doc.metadata || {}), doc.createdAt]
+      );
+    });
   }
 
   async search(query: string, type?: string, tenantId?: string): Promise<SearchDocument[]> {
@@ -50,17 +55,19 @@ export class PostgresSearchRepository implements ISearchRepository {
 
     sql += ' ORDER BY created_at DESC LIMIT 50';
 
-    const res = await dbPool.query(sql, params);
-    return res.rows.map(row =>
-      SearchDocument.create(row.id, {
-        tenantId: row.tenant_id,
-        documentType: row.document_type,
-        title: row.title,
-        description: row.description,
-        metadata: row.metadata,
-        createdAt: new Date(row.created_at)
-      })
-    );
+    return dbPool.withTenantContext(tid, async (client) => {
+      const res = await client.query(sql, params);
+      return res.rows.map(row =>
+        SearchDocument.create(row.id, {
+          tenantId: row.tenant_id,
+          documentType: row.document_type,
+          title: row.title,
+          description: row.description,
+          metadata: row.metadata,
+          createdAt: new Date(row.created_at)
+        })
+      );
+    }, { readOnly: true });
   }
 
   async listAll(options: ListSearchDocumentsOptions = {}): Promise<{ documents: SearchDocument[]; total: number }> {
@@ -68,11 +75,14 @@ export class PostgresSearchRepository implements ISearchRepository {
     const limit = Math.max(1, Math.min(100, options.limit || 20));
     const offset = (page - 1) * limit;
 
+    const isWildcard = options.tenantId === '*';
+    const tid = options.tenantId && !isWildcard ? options.tenantId : 'default';
+
     const conditions: string[] = [];
     const params: any[] = [];
 
-    if (options.tenantId) {
-      params.push(options.tenantId);
+    if (!isWildcard) {
+      params.push(tid);
       conditions.push(`tenant_id = $${params.length}`);
     }
 
@@ -89,43 +99,50 @@ export class PostgresSearchRepository implements ISearchRepository {
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const countRes = await dbPool.query(
-      `SELECT COUNT(*) as count FROM search.search_index ${whereClause}`,
-      params
-    );
-    const total = parseInt(countRes.rows[0]?.count || '0', 10);
+    const runQuery = async (client: any) => {
+      const countRes = await client.query(
+        `SELECT COUNT(*) as count FROM search.search_index ${whereClause}`,
+        params
+      );
+      const total = parseInt(countRes.rows[0]?.count || '0', 10);
 
-    params.push(limit);
-    const limitParam = `$${params.length}`;
-    params.push(offset);
-    const offsetParam = `$${params.length}`;
+      const queryParams = [...params, limit, offset];
+      const limitParam = `$${params.length + 1}`;
+      const offsetParam = `$${params.length + 2}`;
 
-    const res = await dbPool.query(
-      `SELECT id, tenant_id, document_type, title, description, metadata, created_at
-       FROM search.search_index
-       ${whereClause}
-       ORDER BY created_at DESC
-       LIMIT ${limitParam} OFFSET ${offsetParam}`,
-      params
-    );
+      const res = await client.query(
+        `SELECT id, tenant_id, document_type, title, description, metadata, created_at
+         FROM search.search_index
+         ${whereClause}
+         ORDER BY created_at DESC
+         LIMIT ${limitParam} OFFSET ${offsetParam}`,
+        queryParams
+      );
 
-    const documents = res.rows.map(row =>
-      SearchDocument.create(row.id, {
-        tenantId: row.tenant_id,
-        documentType: row.document_type,
-        title: row.title,
-        description: row.description,
-        metadata: row.metadata,
-        createdAt: new Date(row.created_at)
-      })
-    );
+      const documents = res.rows.map((row: any) =>
+        SearchDocument.create(row.id, {
+          tenantId: row.tenant_id,
+          documentType: row.document_type,
+          title: row.title,
+          description: row.description,
+          metadata: row.metadata,
+          createdAt: new Date(row.created_at)
+        })
+      );
 
-    return { documents, total };
+      return { documents, total };
+    };
+
+    return isWildcard
+      ? dbPool.withSystemContext(runQuery, { readOnly: true })
+      : dbPool.withTenantContext(tid, runQuery, { readOnly: true });
   }
 
   async remove(id: string, tenantId?: string): Promise<boolean> {
     const tid = tenantId || 'default';
-    const res = await dbPool.query('DELETE FROM search.search_index WHERE id = $1 AND tenant_id = $2', [id, tid]);
-    return (res.rowCount ?? 0) > 0;
+    return dbPool.withTenantContext(tid, async (client) => {
+      const res = await client.query('DELETE FROM search.search_index WHERE id = $1 AND tenant_id = $2', [id, tid]);
+      return (res.rowCount ?? 0) > 0;
+    });
   }
 }

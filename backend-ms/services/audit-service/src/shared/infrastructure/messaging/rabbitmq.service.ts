@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import amqp from 'amqplib';
 import { z } from 'zod';
 import { logger } from '../logger.js';
+import { getInternalServiceSecret } from '../config/secrets.config.js';
+import { safeCompare } from '../../presentation/gateway-signature.js';
 
 export const domainIntegrationEventSchema = z.object({
   id: z.string().min(1),
@@ -30,6 +32,14 @@ interface BufferedPublishEvent {
   event: DomainIntegrationEvent<any>;
 }
 
+function getSafeSecret(): string {
+  try {
+    return getInternalServiceSecret();
+  } catch {
+    return '';
+  }
+}
+
 export class RabbitMQService {
   private static instance: RabbitMQService;
   private connection: any = null;
@@ -50,6 +60,11 @@ export class RabbitMQService {
     return RabbitMQService.instance;
   }
 
+  public isConnected(): boolean {
+    if (process.env.RABBITMQ_ENABLED === 'false') return true;
+    return Boolean(this.connection && this.channel);
+  }
+
   public async connect(): Promise<void> {
     if (process.env.RABBITMQ_ENABLED === 'false') return;
     if (this.connection && this.channel) return;
@@ -57,9 +72,9 @@ export class RabbitMQService {
 
     this.isConnecting = true;
     try {
-      logger.info('Connecting to RabbitMQ broker...', { url: this.url });
+      logger.info('Connecting to RabbitMQ broker...', { url: this.url.replace(/:[^:@/]+@/, ':***@') });
       this.connection = await amqp.connect(this.url);
-      this.channel = await this.connection.createChannel();
+      this.channel = await this.connection.createConfirmChannel();
 
       await this.channel.assertExchange(this.exchange, 'topic', { durable: true });
       await this.channel.assertExchange(this.dlxExchange, 'direct', { durable: true });
@@ -74,7 +89,7 @@ export class RabbitMQService {
         this.reconnect();
       });
 
-      logger.info('RabbitMQ connected successfully');
+      logger.info('RabbitMQ connected successfully with Publisher Confirms');
       await this.flushPublishQueue();
     } catch (err) {
       logger.error('Failed to connect to RabbitMQ broker', err);
@@ -103,6 +118,70 @@ export class RabbitMQService {
     }
   }
 
+  private buildSignedHeaders<T>(event: DomainIntegrationEvent<T>, content: Buffer): Record<string, any> {
+    const secret = getSafeSecret();
+    const headers: Record<string, any> = {
+      ...(event.tenantId ? { 'x-tenant-id': event.tenantId } : {})
+    };
+    if (secret) {
+      headers['x-message-signature'] = crypto
+        .createHmac('sha256', secret)
+        .update(content.toString('utf8'))
+        .digest('hex');
+    }
+    return headers;
+  }
+
+  private publishWithConfirm(
+    exchangeName: string,
+    routingKey: string,
+    content: Buffer,
+    options: amqp.Options.Publish
+  ): Promise<boolean> {
+    return new Promise((resolve) => {
+      if (!this.channel) return resolve(false);
+      try {
+        this.channel.publish(exchangeName, routingKey, content, options, (err: any) => {
+          if (err) {
+            logger.error(`RabbitMQ broker NACK for routing key '${routingKey}'`, err);
+            return resolve(false);
+          }
+          resolve(true);
+        });
+      } catch (err) {
+        logger.error(`RabbitMQ publish error for '${routingKey}'`, err);
+        resolve(false);
+      }
+    });
+  }
+
+  public async publishConfirmed<T>(routingKey: string, event: DomainIntegrationEvent<T>): Promise<boolean> {
+    if (process.env.RABBITMQ_ENABLED === 'false') return true;
+    if (!this.channel) {
+      await this.connect();
+    }
+    if (!this.channel) {
+      return false;
+    }
+    const content = Buffer.from(JSON.stringify(event));
+    const headers = this.buildSignedHeaders(event, content);
+    const confirmed = await this.publishWithConfirm(this.exchange, routingKey, content, {
+      persistent: true,
+      contentType: 'application/json',
+      messageId: event.id,
+      timestamp: Date.now(),
+      headers
+    });
+    if (confirmed) {
+      logger.info(`Confirmed publish to RabbitMQ: ${routingKey}`, {
+        eventId: event.id,
+        aggregateId: event.aggregateId,
+        tenantId: event.tenantId
+      });
+    }
+    return confirmed;
+  }
+
   public async publish<T>(routingKey: string, event: DomainIntegrationEvent<T>): Promise<void> {
     try {
       if (!this.channel && process.env.RABBITMQ_ENABLED !== 'false') {
@@ -126,13 +205,8 @@ export class RabbitMQService {
       }
 
       const content = Buffer.from(JSON.stringify(event));
-      const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
-      const signature = crypto.createHmac('sha256', internalSecret).update(content.toString('utf8')).digest('hex');
-      const headers: Record<string, any> = {
-        'x-message-signature': signature,
-        ...(event.tenantId ? { 'x-tenant-id': event.tenantId } : {})
-      };
-      this.channel.publish(this.exchange, routingKey, content, {
+      const headers = this.buildSignedHeaders(event, content);
+      const confirmed = await this.publishWithConfirm(this.exchange, routingKey, content, {
         persistent: true,
         contentType: 'application/json',
         messageId: event.id,
@@ -140,11 +214,13 @@ export class RabbitMQService {
         headers
       });
 
-      logger.info(`Published event to RabbitMQ: ${routingKey}`, {
-        eventId: event.id,
-        aggregateId: event.aggregateId,
-        tenantId: event.tenantId
-      });
+      if (confirmed) {
+        logger.info(`Published event to RabbitMQ: ${routingKey}`, {
+          eventId: event.id,
+          aggregateId: event.aggregateId,
+          tenantId: event.tenantId
+        });
+      }
     } catch (err) {
       logger.error(`Failed to publish event ${routingKey}`, err);
     }
@@ -160,19 +236,33 @@ export class RabbitMQService {
         await this.connect();
       }
       if (!this.channel) {
-        setTimeout(() => this.subscribe(serviceQueueName, routingKeys, handler), 5000);
+        const timer = setTimeout(() => this.subscribe(serviceQueueName, routingKeys, handler), 5000);
+        timer.unref();
         return;
       }
 
-      // Assert Dead Letter Exchange and Queue for fault tolerance
       const dlqName = `${serviceQueueName}.dlq`;
       await this.channel.assertQueue(dlqName, { durable: true });
       await this.channel.bindQueue(dlqName, this.dlxExchange, serviceQueueName);
+      await this.channel.bindQueue(dlqName, this.dlxExchange, dlqName);
+
+      // Exponential backoff retry queues (5s -> 30s -> 120s) dead-lettering directly back to serviceQueueName
+      const retryDelaysMs = [5000, 30000, 120000];
+      for (let i = 0; i < retryDelaysMs.length; i++) {
+        const retryQueueName = `${serviceQueueName}.retry.${i + 1}`;
+        await this.channel.assertQueue(retryQueueName, {
+          durable: true,
+          messageTtl: retryDelaysMs[i],
+          deadLetterExchange: '',
+          deadLetterRoutingKey: serviceQueueName
+        });
+        await this.channel.bindQueue(retryQueueName, this.dlxExchange, retryQueueName);
+      }
 
       const q = await this.channel.assertQueue(serviceQueueName, {
         durable: true,
         deadLetterExchange: this.dlxExchange,
-        deadLetterRoutingKey: serviceQueueName
+        deadLetterRoutingKey: dlqName
       });
 
       for (const key of routingKeys) {
@@ -180,7 +270,6 @@ export class RabbitMQService {
         logger.info(`Bound queue '${serviceQueueName}' to exchange '${this.exchange}' with routing key '${key}'`);
       }
 
-      // Performance & resilience: apply consumer prefetch QoS
       const prefetchCount = parseInt(process.env.RABBITMQ_PREFETCH || '10', 10);
       await this.channel.prefetch(prefetchCount);
 
@@ -189,16 +278,22 @@ export class RabbitMQService {
         async (msg: any) => {
           if (!msg) return;
           try {
-            // Cryptographic signature verification if provided (SEC-06)
             const signature = msg.properties?.headers?.['x-message-signature'];
-            if (signature) {
-              const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
-              const expected = crypto.createHmac('sha256', internalSecret).update(msg.content.toString()).digest('hex');
-              if (signature !== expected) {
+            const secret = getSafeSecret();
+            if (signature && secret) {
+              const expected = crypto
+                .createHmac('sha256', secret)
+                .update(msg.content.toString())
+                .digest('hex');
+              if (!safeCompare(String(signature), expected)) {
                 logger.error(`Cryptographic signature mismatch for message on queue ${serviceQueueName}. Routing to DLQ.`);
                 this.channel?.nack(msg, false, false);
                 return;
               }
+            } else if (process.env.NODE_ENV === 'production' && !signature) {
+              logger.error(`Unsigned AMQP message rejected on queue ${serviceQueueName}. Routing to DLQ.`);
+              this.channel?.nack(msg, false, false);
+              return;
             }
 
             let rawEvent: unknown;
@@ -213,8 +308,7 @@ export class RabbitMQService {
             const parsed = domainIntegrationEventSchema.safeParse(rawEvent);
             if (!parsed.success) {
               logger.error(`Message schema validation failed on queue ${serviceQueueName}. Routing to DLQ.`, {
-                errors: parsed.error.errors,
-                rawEvent
+                errors: parsed.error.errors
               });
               this.channel?.nack(msg, false, false);
               return;
@@ -232,9 +326,32 @@ export class RabbitMQService {
             });
             await handler(event);
             this.channel?.ack(msg);
-          } catch (handlerErr) {
-            logger.error(`Handler failed for message on queue ${serviceQueueName}. Routing to DLQ`, handlerErr);
-            // nack without requeue routes directly to deadLetterExchange (microservices.dlx -> dlq)
+          } catch (handlerErr: any) {
+            const currentRetry = Number(msg.properties?.headers?.['x-retry-count'] || 0);
+            if (currentRetry < retryDelaysMs.length && this.channel) {
+              const nextRetry = currentRetry + 1;
+              const retryRoutingKey = `${serviceQueueName}.retry.${nextRetry}`;
+              const headers = {
+                ...(msg.properties?.headers || {}),
+                'x-retry-count': nextRetry,
+                'x-last-error': String(handlerErr?.message || handlerErr || 'Handler failed').slice(0, 500)
+              };
+              const queued = await this.publishWithConfirm(this.dlxExchange, retryRoutingKey, msg.content, {
+                persistent: true,
+                contentType: msg.properties?.contentType || 'application/json',
+                messageId: msg.properties?.messageId,
+                headers
+              });
+              if (queued) {
+                logger.warn(
+                  `Handler failed on ${serviceQueueName}; scheduled retry ${nextRetry}/${retryDelaysMs.length} via ${retryRoutingKey}`,
+                  { error: handlerErr?.message }
+                );
+                this.channel.ack(msg);
+                return;
+              }
+            }
+            logger.error(`Handler failed for message on queue ${serviceQueueName} after ${currentRetry} retries. Routing to DLQ`, handlerErr);
             this.channel?.nack(msg, false, false);
           }
         },

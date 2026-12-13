@@ -7,10 +7,13 @@ import { rabbitmq } from './shared/infrastructure/messaging/rabbitmq.service.js'
 import { monitoringManager } from './infrastructure/monitoring/monitoring.manager.js';
 import { startAuditGrpcServer } from './grpc/audit.grpc-server.js';
 import { logger } from './shared/infrastructure/logger.js';
+import { assertProductionSecrets } from './shared/infrastructure/config/secrets.config.js';
+import { markServerShuttingDown, shutdownTelemetry } from './shared/infrastructure/telemetry.js';
 
 import { AuditEventRecorder } from './presentation/events/audit-event-recorder.js';
 
 async function bootstrap() {
+  assertProductionSecrets({ serviceName: 'audit-service' });
   const port = parseInt(process.env.PORT || '4011', 10);
   const grpcPort = parseInt(process.env.GRPC_PORT || '50061', 10);
 
@@ -37,6 +40,7 @@ async function bootstrap() {
   const shutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    markServerShuttingDown();
     logger.info(`Received ${signal}. Gracefully shutting down audit-service...`);
 
     const forceTimer = setTimeout(() => {
@@ -62,6 +66,7 @@ async function bootstrap() {
 
       await rabbitmq.close();
       await dbPool.close();
+      await shutdownTelemetry('audit-service');
 
       logger.info("audit-service shut down cleanly");
       clearTimeout(forceTimer);

@@ -101,7 +101,9 @@ export class PostgresOrganizationRepository implements IOrganizationRepository {
       org.updatedAt
     ];
 
-    await dbPool.query(query, values);
+    await dbPool.withTenantContext(org.id, async (client) => {
+      await client.query(query, values);
+    });
   }
 
   async findById(id: string): Promise<Organization | null> {
@@ -110,9 +112,11 @@ export class PostgresOrganizationRepository implements IOrganizationRepository {
       WHERE id = $1
       LIMIT 1
     `;
-    const res = await dbPool.query<OrganizationDbRow>(query, [id]);
-    if (res.rows.length === 0) return null;
-    return this.toEntity(res.rows[0]);
+    return dbPool.withTenantContext(id, async (client) => {
+      const res = await client.query<OrganizationDbRow>(query, [id]);
+      if (res.rows.length === 0) return null;
+      return this.toEntity(res.rows[0]);
+    }, { readOnly: true });
   }
 
   async findBySlug(slug: string): Promise<Organization | null> {
@@ -122,9 +126,11 @@ export class PostgresOrganizationRepository implements IOrganizationRepository {
       WHERE slug = $1
       LIMIT 1
     `;
-    const res = await dbPool.query<OrganizationDbRow>(query, [sanitized]);
-    if (res.rows.length === 0) return null;
-    return this.toEntity(res.rows[0]);
+    return dbPool.withSystemContext(async (client) => {
+      const res = await client.query<OrganizationDbRow>(query, [sanitized]);
+      if (res.rows.length === 0) return null;
+      return this.toEntity(res.rows[0]);
+    }, { readOnly: true });
   }
 
   async findAll(filter: FindOrganizationsFilter): Promise<{ items: Organization[]; total: number }> {
@@ -158,55 +164,62 @@ export class PostgresOrganizationRepository implements IOrganizationRepository {
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const countQuery = `
-      SELECT COUNT(*) as total FROM organizations.organizations
-      ${whereClause}
-    `;
-    const countRes = await dbPool.query<{ total: string }>(countQuery, values);
-    const total = parseInt(countRes.rows[0]?.total || '0', 10);
+    return dbPool.withSystemContext(async (client) => {
+      const countQuery = `
+        SELECT COUNT(*) as total FROM organizations.organizations
+        ${whereClause}
+      `;
+      const countRes = await client.query<{ total: string }>(countQuery, values);
+      const total = parseInt(countRes.rows[0]?.total || '0', 10);
 
-    const limit = Math.min(100, Math.max(1, filter.limit || 20));
-    const page = Math.max(1, filter.page || 1);
-    const offset = (page - 1) * limit;
+      const limit = Math.min(100, Math.max(1, filter.limit || 20));
+      const page = Math.max(1, filter.page || 1);
+      const offset = (page - 1) * limit;
 
-    const dataQuery = `
-      SELECT * FROM organizations.organizations
-      ${whereClause}
-      ORDER BY created_at DESC
-      LIMIT $${idx} OFFSET $${idx + 1}
-    `;
-    values.push(limit, offset);
+      const dataQuery = `
+        SELECT * FROM organizations.organizations
+        ${whereClause}
+        ORDER BY created_at DESC
+        LIMIT $${idx} OFFSET $${idx + 1}
+      `;
 
-    const res = await dbPool.query<OrganizationDbRow>(dataQuery, values);
-    return {
-      items: res.rows.map((r) => this.toEntity(r)),
-      total
-    };
+      const res = await client.query<OrganizationDbRow>(dataQuery, [...values, limit, offset]);
+      return {
+        items: res.rows.map((r) => this.toEntity(r)),
+        total
+      };
+    }, { readOnly: true });
   }
 
   async delete(id: string): Promise<boolean> {
-    const res = await dbPool.query(`DELETE FROM organizations.organizations WHERE id = $1`, [id]);
-    return (res.rowCount || 0) > 0;
+    return dbPool.withTenantContext(id, async (client) => {
+      const res = await client.query(`DELETE FROM organizations.organizations WHERE id = $1`, [id]);
+      return (res.rowCount || 0) > 0;
+    });
   }
 
   async exists(id: string): Promise<boolean> {
-    const res = await dbPool.query(`SELECT 1 FROM organizations.organizations WHERE id = $1 LIMIT 1`, [id]);
-    return res.rows.length > 0;
+    return dbPool.withTenantContext(id, async (client) => {
+      const res = await client.query(`SELECT 1 FROM organizations.organizations WHERE id = $1 LIMIT 1`, [id]);
+      return res.rows.length > 0;
+    }, { readOnly: true });
   }
 
   async existsBySlug(slug: string, excludeId?: string): Promise<boolean> {
     const sanitized = Organization.sanitizeSlug(slug);
-    if (excludeId) {
-      const res = await dbPool.query(
-        `SELECT 1 FROM organizations.organizations WHERE slug = $1 AND id <> $2 LIMIT 1`,
-        [sanitized, excludeId]
+    return dbPool.withSystemContext(async (client) => {
+      if (excludeId) {
+        const res = await client.query(
+          `SELECT 1 FROM organizations.organizations WHERE slug = $1 AND id <> $2 LIMIT 1`,
+          [sanitized, excludeId]
+        );
+        return res.rows.length > 0;
+      }
+      const res = await client.query(
+        `SELECT 1 FROM organizations.organizations WHERE slug = $1 LIMIT 1`,
+        [sanitized]
       );
       return res.rows.length > 0;
-    }
-    const res = await dbPool.query(
-      `SELECT 1 FROM organizations.organizations WHERE slug = $1 LIMIT 1`,
-      [sanitized]
-    );
-    return res.rows.length > 0;
+    }, { readOnly: true });
   }
 }

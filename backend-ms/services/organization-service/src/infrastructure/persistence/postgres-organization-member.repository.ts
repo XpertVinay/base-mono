@@ -68,7 +68,9 @@ export class PostgresOrganizationMemberRepository implements IOrganizationMember
       member.updatedAt
     ];
 
-    await dbPool.query(query, values);
+    await dbPool.withTenantContext(member.organizationId, async (client) => {
+      await client.query(query, values);
+    });
   }
 
   async findById(id: string): Promise<OrganizationMember | null> {
@@ -77,9 +79,11 @@ export class PostgresOrganizationMemberRepository implements IOrganizationMember
       WHERE id = $1
       LIMIT 1
     `;
-    const res = await dbPool.query<MemberDbRow>(query, [id]);
-    if (res.rows.length === 0) return null;
-    return this.toEntity(res.rows[0]);
+    return dbPool.withSystemContext(async (client) => {
+      const res = await client.query<MemberDbRow>(query, [id]);
+      if (res.rows.length === 0) return null;
+      return this.toEntity(res.rows[0]);
+    }, { readOnly: true });
   }
 
   async findByOrgAndUser(organizationId: string, userId: string): Promise<OrganizationMember | null> {
@@ -88,9 +92,11 @@ export class PostgresOrganizationMemberRepository implements IOrganizationMember
       WHERE organization_id = $1 AND user_id = $2
       LIMIT 1
     `;
-    const res = await dbPool.query<MemberDbRow>(query, [organizationId, userId]);
-    if (res.rows.length === 0) return null;
-    return this.toEntity(res.rows[0]);
+    return dbPool.withTenantContext(organizationId, async (client) => {
+      const res = await client.query<MemberDbRow>(query, [organizationId, userId]);
+      if (res.rows.length === 0) return null;
+      return this.toEntity(res.rows[0]);
+    }, { readOnly: true });
   }
 
   async findAllByOrg(
@@ -121,53 +127,60 @@ export class PostgresOrganizationMemberRepository implements IOrganizationMember
 
     const whereClause = `WHERE ${conditions.join(' AND ')}`;
 
-    const countQuery = `
-      SELECT COUNT(*) as total FROM organizations.organization_members
-      ${whereClause}
-    `;
-    const countRes = await dbPool.query<{ total: string }>(countQuery, values);
-    const total = parseInt(countRes.rows[0]?.total || '0', 10);
+    return dbPool.withTenantContext(organizationId, async (client) => {
+      const countQuery = `
+        SELECT COUNT(*) as total FROM organizations.organization_members
+        ${whereClause}
+      `;
+      const countRes = await client.query<{ total: string }>(countQuery, values);
+      const total = parseInt(countRes.rows[0]?.total || '0', 10);
 
-    const limit = Math.min(100, Math.max(1, filter.limit || 20));
-    const page = Math.max(1, filter.page || 1);
-    const offset = (page - 1) * limit;
+      const limit = Math.min(100, Math.max(1, filter.limit || 20));
+      const page = Math.max(1, filter.page || 1);
+      const offset = (page - 1) * limit;
 
-    const dataQuery = `
-      SELECT * FROM organizations.organization_members
-      ${whereClause}
-      ORDER BY created_at ASC
-      LIMIT $${idx} OFFSET $${idx + 1}
-    `;
-    values.push(limit, offset);
+      const dataQuery = `
+        SELECT * FROM organizations.organization_members
+        ${whereClause}
+        ORDER BY created_at ASC
+        LIMIT $${idx} OFFSET $${idx + 1}
+      `;
 
-    const res = await dbPool.query<MemberDbRow>(dataQuery, values);
-    return {
-      items: res.rows.map((r) => this.toEntity(r)),
-      total
-    };
+      const res = await client.query<MemberDbRow>(dataQuery, [...values, limit, offset]);
+      return {
+        items: res.rows.map((r) => this.toEntity(r)),
+        total
+      };
+    }, { readOnly: true });
   }
 
   async delete(id: string): Promise<boolean> {
-    const res = await dbPool.query(
-      `DELETE FROM organizations.organization_members WHERE id = $1`,
-      [id]
-    );
-    return (res.rowCount || 0) > 0;
+    return dbPool.withSystemContext(async (client) => {
+      const res = await client.query(
+        `DELETE FROM organizations.organization_members WHERE id = $1`,
+        [id]
+      );
+      return (res.rowCount || 0) > 0;
+    });
   }
 
   async deleteByOrg(organizationId: string): Promise<number> {
-    const res = await dbPool.query(
-      `DELETE FROM organizations.organization_members WHERE organization_id = $1`,
-      [organizationId]
-    );
-    return res.rowCount || 0;
+    return dbPool.withTenantContext(organizationId, async (client) => {
+      const res = await client.query(
+        `DELETE FROM organizations.organization_members WHERE organization_id = $1`,
+        [organizationId]
+      );
+      return res.rowCount || 0;
+    });
   }
 
   async countByOrg(organizationId: string): Promise<number> {
-    const res = await dbPool.query<{ count: string }>(
-      `SELECT COUNT(*) as count FROM organizations.organization_members WHERE organization_id = $1`,
-      [organizationId]
-    );
-    return parseInt(res.rows[0]?.count || '0', 10);
+    return dbPool.withTenantContext(organizationId, async (client) => {
+      const res = await client.query<{ count: string }>(
+        `SELECT COUNT(*) as count FROM organizations.organization_members WHERE organization_id = $1`,
+        [organizationId]
+      );
+      return parseInt(res.rows[0]?.count || '0', 10);
+    }, { readOnly: true });
   }
 }

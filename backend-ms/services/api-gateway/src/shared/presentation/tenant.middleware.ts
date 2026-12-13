@@ -1,7 +1,11 @@
-import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
 import { MultiTenancyMode, TenantContext } from '../contracts/index.js';
 export type { MultiTenancyConfig } from '../contracts/index.js';
+import { getMultiTenancyConfig } from '../infrastructure/config/multi-tenancy.config.js';
+import { getInternalServiceSecret } from '../infrastructure/config/secrets.config.js';
+import { safeCompare } from './gateway-signature.js';
+
+export { getMultiTenancyConfig };
 
 declare global {
   namespace Express {
@@ -13,8 +17,13 @@ declare global {
 
 const VALID_TENANT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
-import { getMultiTenancyConfig } from '../infrastructure/config/multi-tenancy.config.js';
-export { getMultiTenancyConfig };
+function getSafeInternalSecret(): string {
+  try {
+    return getInternalServiceSecret();
+  } catch {
+    return '';
+  }
+}
 
 function extractSubdomainTenant(req: Request): string | undefined {
   const host = req.hostname || req.header('host')?.split(':')[0];
@@ -44,13 +53,11 @@ export function resolveTenantContext(req: Request, overrideMode?: MultiTenancyMo
     };
   }
 
-  const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+  const internalSecret = getSafeInternalSecret();
   const clientSecret = req.header('x-internal-secret');
-  const isTrustedGateway = Boolean(
-    clientSecret &&
-    clientSecret.length === internalSecret.length &&
-    crypto.timingSafeEqual(Buffer.from(clientSecret, 'utf8'), Buffer.from(internalSecret, 'utf8'))
-  ) && req.header('x-tenant-verified') === 'true';
+  const isTrustedGateway =
+    Boolean(internalSecret && clientSecret && safeCompare(clientSecret, internalSecret)) &&
+    req.header('x-tenant-verified') === 'true';
 
   const headerTenantId = req.header(cfg.tenantHeader)?.trim();
   const headerTenantSlug = req.header(cfg.tenantSlugHeader)?.trim();
@@ -162,7 +169,6 @@ export function tenantContextMiddleware(options?: { mode?: MultiTenancyMode }) {
 
     const tenantCtx = resolveTenantContext(req, options?.mode);
 
-    // Prevent cross-tenant IDOR if authenticated user token specifies a different tenant than header
     if (
       tenantCtx.multiTenancyEnabled &&
       req.user?.tenantId &&

@@ -4,44 +4,52 @@ import { dbPool } from '../../shared/infrastructure/database/connection-pool.js'
 
 export class PostgresAuditRepository implements IAuditRepository {
   async save(log: AuditLog): Promise<void> {
-    await dbPool.query(
-      `INSERT INTO audit.audit_logs (
-        id, tenant_id, actor_id, actor_email, action, resource, resource_id, severity, details, ip_address, correlation_id, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-      [
-        log.id,
-        log.tenantId,
-        log.actorId || null,
-        log.actorEmail || null,
-        log.action,
-        log.resource,
-        log.resourceId || null,
-        log.severity,
-        JSON.stringify(log.details || {}),
-        log.ipAddress || null,
-        log.correlationId || null,
-        log.createdAt
-      ]
-    );
+    const tid = log.tenantId || 'default';
+    await dbPool.withTenantContext(tid, async (client) => {
+      await client.query(
+        `INSERT INTO audit.audit_logs (
+          id, tenant_id, actor_id, actor_email, action, resource, resource_id, severity, details, ip_address, correlation_id, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+        [
+          log.id,
+          tid,
+          log.actorId || null,
+          log.actorEmail || null,
+          log.action,
+          log.resource,
+          log.resourceId || null,
+          log.severity,
+          JSON.stringify(log.details || {}),
+          log.ipAddress || null,
+          log.correlationId || null,
+          log.createdAt
+        ]
+      );
+    });
   }
 
   async findById(id: string, tenantId?: string): Promise<AuditLog | null> {
     const tid = tenantId || 'default';
-    const res = await dbPool.query(
-      `SELECT id, tenant_id, actor_id, actor_email, action, resource, resource_id, severity, details, ip_address, correlation_id, created_at
-       FROM audit.audit_logs WHERE id = $1 AND tenant_id = $2`,
-      [id, tid]
-    );
-    if (res.rows.length === 0) return null;
-    return this.mapToDomain(res.rows[0]);
+    return dbPool.withTenantContext(tid, async (client) => {
+      const res = await client.query(
+        `SELECT id, tenant_id, actor_id, actor_email, action, resource, resource_id, severity, details, ip_address, correlation_id, created_at
+         FROM audit.audit_logs WHERE id = $1 AND tenant_id = $2`,
+        [id, tid]
+      );
+      if (res.rows.length === 0) return null;
+      return this.mapToDomain(res.rows[0]);
+    }, { readOnly: true });
   }
 
   async query(filter: AuditQueryFilter): Promise<AuditLog[]> {
+    const isWildcard = filter.tenantId === '*';
+    const tid = filter.tenantId && !isWildcard ? filter.tenantId : 'default';
+
     const conditions: string[] = [];
     const params: any[] = [];
 
-    if (filter.tenantId) {
-      params.push(filter.tenantId);
+    if (!isWildcard) {
+      params.push(tid);
       conditions.push(`tenant_id = $${params.length}`);
     }
 
@@ -76,17 +84,25 @@ export class PostgresAuditRepository implements IAuditRepository {
     params.push(limit);
     sql += ` ORDER BY created_at DESC LIMIT $${params.length}`;
 
-    const res = await dbPool.query(sql, params);
-    return res.rows.map(row => this.mapToDomain(row));
+    const execQuery = async (client: any) => {
+      const res = await client.query(sql, params);
+      return res.rows.map((row: any) => this.mapToDomain(row));
+    };
+
+    return isWildcard
+      ? dbPool.withSystemContext(execQuery, { readOnly: true })
+      : dbPool.withTenantContext(tid, execQuery, { readOnly: true });
   }
 
   async delete(id: string, tenantId?: string): Promise<boolean> {
     const tid = tenantId || 'default';
-    const res = await dbPool.query(
-      `DELETE FROM audit.audit_logs WHERE id = $1 AND tenant_id = $2`,
-      [id, tid]
-    );
-    return (res.rowCount ?? 0) > 0;
+    return dbPool.withTenantContext(tid, async (client) => {
+      const res = await client.query(
+        `DELETE FROM audit.audit_logs WHERE id = $1 AND tenant_id = $2`,
+        [id, tid]
+      );
+      return (res.rowCount ?? 0) > 0;
+    });
   }
 
   private mapToDomain(row: any): AuditLog {

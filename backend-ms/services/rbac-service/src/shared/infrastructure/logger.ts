@@ -1,10 +1,10 @@
-type LogLevel = 'info' | 'warn' | 'error' | 'debug';
+export type LogLevel = 'info' | 'warn' | 'error' | 'debug';
 
 interface LogPayload {
   level: LogLevel;
   message: string;
+  service: string;
   timestamp: string;
-  service?: string;
   meta?: Record<string, any>;
   error?: string;
   stack?: string;
@@ -18,17 +18,17 @@ export class Logger {
       level,
       message,
       service: this.serviceName,
-      timestamp: new Date().toISOString(),
-      ...(meta && { meta })
+      timestamp: new Date().toISOString()
     };
-
+    if (meta && Object.keys(meta).length > 0) {
+      payload.meta = meta;
+    }
     if (err) {
-      payload.error = err.message;
+      payload.error = err.message || String(err);
       if (process.env.NODE_ENV !== 'production') {
         payload.stack = err.stack;
       }
     }
-
     return JSON.stringify(payload);
   }
 
@@ -41,7 +41,7 @@ export class Logger {
   }
 
   error(message: string, err?: any, meta?: Record<string, any>): void {
-    const errorObj = err instanceof Error ? err : typeof err === 'string' ? new Error(err) : undefined;
+    const errorObj = err instanceof Error ? err : err ? new Error(String(err)) : undefined;
     console.error(this.formatMessage('error', message, meta, errorObj));
   }
 

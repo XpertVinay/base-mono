@@ -7,6 +7,7 @@ import { IRoleRepository } from '../domain/repositories/role-repository.interfac
 import { IPermissionRepository } from '../domain/repositories/permission-repository.interface.js';
 import { IUserRoleRepository } from '../domain/repositories/user-role-repository.interface.js';
 import { logger } from '../shared/infrastructure/logger.js';
+import { withGrpcAuth } from '../shared/infrastructure/grpc-auth.interceptor.js';
 import { invokeExpressApp } from './express-grpc-bridge.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -37,7 +38,7 @@ export function startRbacGrpcServer(
 
   const server = new grpc.Server();
 
-  server.addService(rbacProto.RbacService.service, {
+  server.addService(rbacProto.RbacService.service, withGrpcAuth({
     GetRole: async (call: any, callback: any) => {
       const requestId = `grpc-rbac-${Date.now()}`;
       try {
@@ -209,7 +210,7 @@ export function startRbacGrpcServer(
         });
       }
     }
-  });
+  }, { publicMethods: ['HealthCheck'] }));
 
   server.bindAsync(
     `0.0.0.0:${port}`,

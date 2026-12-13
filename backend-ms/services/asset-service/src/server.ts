@@ -6,8 +6,11 @@ import { dbPool } from './shared/infrastructure/database/connection-pool.js';
 import { rabbitmq } from './shared/infrastructure/messaging/rabbitmq.service.js';
 import { startAssetGrpcServer } from './grpc/asset.grpc-server.js';
 import { logger } from './shared/infrastructure/logger.js';
+import { assertProductionSecrets } from './shared/infrastructure/config/secrets.config.js';
+import { markServerShuttingDown, shutdownTelemetry } from './shared/infrastructure/telemetry.js';
 
 async function bootstrap() {
+  assertProductionSecrets({ serviceName: 'asset-service' });
   const port = parseInt(process.env.PORT || '4002', 10);
   const grpcPort = parseInt(process.env.GRPC_PORT || '50052', 10);
   await rabbitmq.connect();
@@ -23,6 +26,7 @@ async function bootstrap() {
   const shutdown = async (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    markServerShuttingDown();
     logger.info(`Received ${signal}. Gracefully shutting down asset-service...`);
 
     const forceTimer = setTimeout(() => {
@@ -48,6 +52,7 @@ async function bootstrap() {
 
       await rabbitmq.close();
       await dbPool.close();
+      await shutdownTelemetry('asset-service');
 
       logger.info("asset-service shut down cleanly");
       clearTimeout(forceTimer);

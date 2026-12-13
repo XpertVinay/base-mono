@@ -68,16 +68,38 @@ export class SqlSafetyValidator {
       }
     }
 
-    // Optional schema allowlist check on schema.table references
+    // Schema allowlist check on FROM/JOIN table references
     if (options?.allowedSchemas && options.allowedSchemas.length > 0) {
       const allowedSet = new Set(options.allowedSchemas.map(s => s.toLowerCase()));
-      const schemaMatches = strippedStrings.matchAll(/\b(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_]*)\.[a-zA-Z_][a-zA-Z0-9_]*/gi);
-      for (const match of schemaMatches) {
-        const schemaName = match[1].toLowerCase();
-        if (!allowedSet.has(schemaName) && schemaName !== 'information_schema' && schemaName !== 'pg_catalog') {
+      const cteNames = new Set<string>();
+      for (const cteMatch of strippedStrings.matchAll(/\b(?:WITH|,)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\(/gi)) {
+        cteNames.add(cteMatch[1].toLowerCase());
+      }
+      const tableRefMatches = strippedStrings.matchAll(
+        /\b(?:FROM|JOIN)\s+(?!\()([a-zA-Z_][a-zA-Z0-9_]*)(?:\.([a-zA-Z_][a-zA-Z0-9_]*))?/gi
+      );
+      for (const match of tableRefMatches) {
+        const firstIdent = match[1].toLowerCase();
+        const secondIdent = match[2];
+        if (!secondIdent) {
+          if (cteNames.has(firstIdent)) {
+            continue;
+          }
           return {
             valid: false,
-            reason: `Schema '${schemaName}' is not in the allowed schemas list`
+            reason: `Table '${match[1]}' must be explicitly schema-qualified when allowedSchemas is enforced`
+          };
+        }
+        if (firstIdent === 'pg_catalog') {
+          return {
+            valid: false,
+            reason: "Schema 'pg_catalog' is forbidden in read-only MCP database queries"
+          };
+        }
+        if (!allowedSet.has(firstIdent) && firstIdent !== 'information_schema') {
+          return {
+            valid: false,
+            reason: `Schema '${firstIdent}' is not in the allowed schemas list`
           };
         }
       }

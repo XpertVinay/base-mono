@@ -416,11 +416,29 @@ test('ai-service integrates Communication, Search, Internal/External DB, Externa
     assert.equal(orchRes.json.data.results[2].result.structuredContent.body, 'Customer tier: ENTERPRISE');
     assert.equal(orchRes.json.data.results[3].result.structuredContent.score, 50);
 
-    // 8. Direct gRPC AIService.CallTool
+    // 8. Direct gRPC AIService.CallTool (requires internal metadata auth; unauthenticated calls rejected)
     const protoPath = path.resolve(__dirname, '../src/proto/ai.proto');
     const packageDef = protoLoader.loadSync(protoPath, { keepCase: true, longs: String, enums: String, defaults: true, oneofs: true });
     const desc = grpc.loadPackageDefinition(packageDef) as any;
     const grpcClient = new desc.ai.AIService(`127.0.0.1:${grpcPort}`, grpc.credentials.createInsecure());
+
+    await assert.rejects(
+      () =>
+        new Promise<any>((resolve, reject) => {
+          grpcClient.CallTool(
+            {
+              tenantId: 'tenant-1',
+              qualifiedName: 'partner-billing.get_invoice',
+              argumentsJson: JSON.stringify({ invoiceId: 'inv-grpc-1' })
+            },
+            (err: any, resp: any) => (err ? reject(err) : resolve(resp))
+          );
+        }),
+      (err: any) => err?.code === grpc.status.UNAUTHENTICATED
+    );
+
+    const grpcMetadata = new grpc.Metadata();
+    grpcMetadata.set('x-internal-secret', process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars');
 
     const grpcCallResult = await new Promise<any>((resolve, reject) => {
       grpcClient.CallTool(
@@ -429,6 +447,7 @@ test('ai-service integrates Communication, Search, Internal/External DB, Externa
           qualifiedName: 'partner-billing.get_invoice',
           argumentsJson: JSON.stringify({ invoiceId: 'inv-grpc-1' })
         },
+        grpcMetadata,
         (err: any, resp: any) => (err ? reject(err) : resolve(resp))
       );
     });

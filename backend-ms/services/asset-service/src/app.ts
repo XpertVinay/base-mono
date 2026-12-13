@@ -3,6 +3,13 @@ import helmet from 'helmet';
 import cors from 'cors';
 import compression from 'compression';
 import { correlationIdMiddleware } from './shared/presentation/request-context.js';
+import {
+  createLivenessHandler,
+  createReadinessHandler,
+  createTracingMiddleware
+} from './shared/infrastructure/telemetry.js';
+import { dbPool } from './shared/infrastructure/database/connection-pool.js';
+import { rabbitmq } from './shared/infrastructure/messaging/rabbitmq.service.js';
 import { tenantContextMiddleware } from './shared/presentation/tenant.middleware.js';
 import { rateLimiter } from './shared/presentation/rate-limiter.middleware.js';
 import { createServiceMetrics } from './shared/presentation/metrics.middleware.js';
@@ -40,6 +47,7 @@ export function createApp(customRepo?: IAssetRepository): {
   app.get('/metrics', metrics.metricsHandler());
   app.use(express.json({ limit: '10mb' }));
   app.use(correlationIdMiddleware);
+  app.use(createTracingMiddleware('asset-service'));
   app.use(tenantContextMiddleware());
   app.use(rateLimiter());
 
@@ -61,18 +69,19 @@ export function createApp(customRepo?: IAssetRepository): {
   );
   const router = createAssetRouter(controller);
 
-  const healthHandler = (_req: express.Request, res: express.Response) =>
-    res.status(200).json({
-      status: 'ok',
-      service: 'asset-service',
-      timestamp: new Date().toISOString()
-    });
+  const healthHandler = createLivenessHandler('asset-service');
+  const readinessHandler = createReadinessHandler({
+    serviceName: 'asset-service',
+    checkDb: () => dbPool.checkHealth(),
+    checkBroker: () => rabbitmq.isConnected()
+  });
 
+  app.get(['/ready', '/health/ready'], readinessHandler);
   app.get(
     [
       '/health',
-      '/ready',
       '/live',
+      '/health/live',
       '/api/v1/assets/health',
       '/api/assets/health',
       '/api/v1/asset/health',

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { UseCase } from '../../shared/application/use-case.interface.js';
 import { Result } from '../../shared/domain/result.js';
 import { IOrderRepository } from '../../domain/repositories/order-repository.interface.js';
@@ -23,52 +24,31 @@ export class CreateOrderUseCase implements UseCase<CreateOrderInput, OrderDto> {
     try {
       const tenantId = input.tenantId || 'default';
 
-      // 1. Pre-check stock
+      // 1. Pre-check stock and authoritative unit pricing when available from inventory-service
       for (const item of input.items) {
+        if (typeof (this.inventoryClient as any).getStockInfo === 'function') {
+          const info = await this.inventoryClient.getStockInfo(item.productId, tenantId);
+          if (info) {
+            if (info.availableQuantity < item.quantity) {
+              return Result.fail(`Product '${item.productName}' is out of stock`);
+            }
+            if (info.unitPrice && info.unitPrice > 0 && Math.abs(info.unitPrice - item.unitPrice) > 0.001) {
+              return Result.fail(
+                `Authoritative unit price mismatch for '${item.productName}'. Expected ${info.unitPrice}`
+              );
+            }
+            continue;
+          }
+        }
         const available = await this.inventoryClient.checkStock(item.productId, item.quantity, tenantId);
         if (!available) {
           return Result.fail(`Product '${item.productName}' is out of stock`);
         }
       }
 
-      // 2. Persist order
+      // 2. Build domain order & prepare outbox integration event
       const order = Order.create(input.userId, input.items, input.currency || 'USD', undefined, tenantId);
-      await this.repo.save(order);
-
-      // 3. Atomically reserve stock for each item with compensation tracking
-      const reservedItems: Array<{ productId: string; quantity: number }> = [];
-      let reservationFailed = false;
-      let failureReason = '';
-
-      for (const item of input.items) {
-        const reservedOk = await this.inventoryClient.reserveStock(item.productId, item.quantity, order.id, tenantId);
-        if (!reservedOk) {
-          reservationFailed = true;
-          failureReason = `Stock reservation failed for product '${item.productName}'`;
-          break;
-        }
-        reservedItems.push({ productId: item.productId, quantity: item.quantity });
-      }
-
-      // 4. Saga Compensation if any item failed reservation
-      if (reservationFailed) {
-        order.cancel(failureReason);
-        await this.repo.update(order);
-
-        // Compensate / release previously reserved stock
-        for (const item of reservedItems) {
-          try {
-            await this.inventoryClient.releaseStock(item.productId, item.quantity, order.id, tenantId);
-          } catch {
-            // Logged inside client
-          }
-        }
-
-        return Result.fail(failureReason);
-      }
-
-      // 5. Publish RabbitMQ Event
-      await rabbitmq.publish('orders.order_created', {
+      const orderCreatedEvent = {
         id: crypto.randomUUID(),
         eventName: 'orders.order_created',
         aggregateId: order.id,
@@ -83,7 +63,85 @@ export class CreateOrderUseCase implements UseCase<CreateOrderInput, OrderDto> {
         },
         version: 1,
         tenantId: order.tenantId
-      });
+      };
+
+      // 3. Reserve inventory (prefer atomic batch RPC; compensate or cancel if reservation fails)
+      const useBatchReserve = typeof (this.inventoryClient as any).reserveItems === 'function';
+      if (useBatchReserve) {
+        const reservedAll = await this.inventoryClient.reserveItems(
+          input.items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+          order.id,
+          tenantId
+        );
+        if (!reservedAll) {
+          order.cancel('Stock reservation failed');
+          await this.repo.save(order);
+          return Result.fail('Stock reservation failed for one or more products');
+        }
+      } else {
+        await this.repo.save(order);
+        const reservedItems: Array<{ productId: string; quantity: number }> = [];
+        let reservationFailed = false;
+        let failureReason = '';
+
+        for (const item of input.items) {
+          const reservedOk = await this.inventoryClient.reserveStock(item.productId, item.quantity, order.id, tenantId);
+          if (!reservedOk) {
+            reservationFailed = true;
+            failureReason = `Stock reservation failed for product '${item.productName}'`;
+            break;
+          }
+          reservedItems.push({ productId: item.productId, quantity: item.quantity });
+        }
+
+        if (reservationFailed) {
+          order.cancel(failureReason);
+          await this.repo.update(order);
+
+          for (const item of reservedItems) {
+            try {
+              await this.inventoryClient.releaseStock(item.productId, item.quantity, order.id, tenantId);
+            } catch {
+              // Logged inside client
+            }
+          }
+
+          return Result.fail(failureReason);
+        }
+      }
+
+      // 4. Persist order + outbox atomically (or compensate inventory if DB persistence fails)
+      if (useBatchReserve) {
+        try {
+          if (this.repo.saveWithOutbox) {
+            await this.repo.saveWithOutbox(order, [
+              {
+                id: orderCreatedEvent.id,
+                tenantId: order.tenantId,
+                aggregateId: order.id,
+                routingKey: 'orders.order_created',
+                eventName: 'orders.order_created',
+                payload: orderCreatedEvent.payload,
+                version: 1
+              }
+            ]);
+          } else {
+            await this.repo.save(order);
+            await rabbitmq.publish('orders.order_created', orderCreatedEvent);
+          }
+        } catch (persistErr) {
+          await this.inventoryClient
+            .releaseItems(
+              input.items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+              order.id,
+              tenantId
+            )
+            .catch(() => {});
+          throw persistErr;
+        }
+      } else {
+        await rabbitmq.publish('orders.order_created', orderCreatedEvent);
+      }
 
       return Result.ok(this.mapDto(order));
     } catch (err: any) {
@@ -124,15 +182,55 @@ export class CancelOrderUseCase implements UseCase<{ orderId: string; userId: st
     }
 
     order.cancel();
-    await this.repo.update(order);
+    const cancelEvent = {
+      id: crypto.randomUUID(),
+      eventName: 'orders.order_cancelled',
+      aggregateId: order.id,
+      occurredAt: new Date().toISOString(),
+      payload: {
+        orderId: order.id,
+        tenantId: order.tenantId,
+        userId: order.userId,
+        items: order.items
+      },
+      version: 1,
+      tenantId: order.tenantId
+    };
+
+    if (this.repo.updateWithOutbox) {
+      await this.repo.updateWithOutbox(order, [
+        {
+          id: cancelEvent.id,
+          tenantId: order.tenantId,
+          aggregateId: order.id,
+          routingKey: 'orders.order_cancelled',
+          eventName: 'orders.order_cancelled',
+          payload: cancelEvent.payload,
+          version: 1
+        }
+      ]);
+    } else {
+      await this.repo.update(order);
+      await rabbitmq.publish('orders.order_cancelled', cancelEvent);
+    }
 
     // Release reserved inventory upon cancellation
     if (this.inventoryClient) {
-      for (const item of order.items) {
-        try {
-          await this.inventoryClient.releaseStock(item.productId, item.quantity, order.id, order.tenantId);
-        } catch {
-          // Logged inside client
+      if (typeof (this.inventoryClient as any).releaseItems === 'function') {
+        await this.inventoryClient
+          .releaseItems(
+            order.items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+            order.id,
+            order.tenantId
+          )
+          .catch(() => {});
+      } else {
+        for (const item of order.items) {
+          try {
+            await this.inventoryClient.releaseStock(item.productId, item.quantity, order.id, order.tenantId);
+          } catch {
+            // Logged inside client
+          }
         }
       }
     }

@@ -7,6 +7,7 @@ import compression from 'compression';
 import jwt from 'jsonwebtoken';
 import swaggerUi from 'swagger-ui-express';
 import { correlationIdMiddleware } from './shared/presentation/request-context.js';
+import { createTracingMiddleware, isServerShuttingDown } from './shared/infrastructure/telemetry.js';
 import { getMultiTenancyConfig, tenantContextMiddleware } from './shared/presentation/tenant.middleware.js';
 import {
   rateLimiter,
@@ -26,6 +27,20 @@ import { swaggerGrpcDoc } from './docs/swagger-grpc.js';
 import { swaggerCombinedDoc } from './docs/swagger-combined.js';
 import { swaggerBackofficeDoc } from './docs/swagger-backoffice.js';
 import {
+  assertProductionSecrets,
+  getInternalServiceSecret,
+  getJwtPublicKey,
+  getJwtSecret,
+  isProductionEnv
+} from './shared/infrastructure/config/secrets.config.js';
+import { safeCompare, signGatewayContext } from './shared/presentation/gateway-signature.js';
+import { JwksVerifier } from './infrastructure/security/jwks-verifier.js';
+import { redisClient } from './shared/infrastructure/cache/redis-client.js';
+import {
+  HttpHealthResult,
+  HttpUpstreamProxyManager
+} from './infrastructure/proxy/http-upstream-proxy.js';
+import {
   GRPC_SERVICE_DEFINITIONS,
   GrpcGatewayClientManager,
   GrpcHealthResult,
@@ -33,16 +48,13 @@ import {
 } from './grpc/grpc-gateway.client.js';
 
 export interface ApiGatewayDependencies {
+  upstreamTransport?: 'http2' | 'grpc';
   grpcTargets?: Partial<Record<ServiceKey, string>>;
   grpcClientManager?: GrpcGatewayClientManager;
-}
-
-function safeCompare(a?: string | null, b?: string | null): boolean {
-  if (!a || !b) return false;
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  httpTargets?: Partial<Record<ServiceKey, string>>;
+  httpProxyManager?: HttpUpstreamProxyManager;
+  jwksVerifier?: JwksVerifier;
+  isSessionRevoked?: (sessionId: string) => Promise<boolean>;
 }
 
 const SKIP_FORWARD_REQUEST_HEADERS = new Set([
@@ -68,11 +80,35 @@ const SKIP_FORWARD_RESPONSE_HEADERS = new Set([
 export function createApp(deps: ApiGatewayDependencies = {}): {
   app: Express;
   grpcManager: GrpcGatewayClientManager;
+  httpProxy: HttpUpstreamProxyManager;
+  upstreamTransport: 'http2' | 'grpc';
 } {
-  const app = express();
-  const grpcManager = deps.grpcClientManager || new GrpcGatewayClientManager(deps.grpcTargets);
+  assertProductionSecrets({
+    serviceName: 'api-gateway',
+    requireJwtPublicKeyOrJwks: true
+  });
 
-  if (!process.env.JWT_PUBLIC_KEY && !process.env.IAM_JWT_PUBLIC_KEY) {
+  const app = express();
+  const hasExplicitGrpcInjection = Boolean(deps.grpcClientManager || deps.grpcTargets);
+  const upstreamTransport: 'http2' | 'grpc' =
+    deps.upstreamTransport ||
+    (hasExplicitGrpcInjection ? 'grpc' : undefined) ||
+    (process.env.GATEWAY_UPSTREAM_TRANSPORT?.trim().toLowerCase() === 'grpc' ? 'grpc' : 'http2');
+  const useHttpUpstream = upstreamTransport === 'http2';
+
+  const grpcManager = deps.grpcClientManager || new GrpcGatewayClientManager(deps.grpcTargets);
+  const httpProxy = deps.httpProxyManager || new HttpUpstreamProxyManager(deps.httpTargets);
+  const jwksVerifier = deps.jwksVerifier || new JwksVerifier();
+
+  const checkSessionRevoked =
+    deps.isSessionRevoked ||
+    (async (sessionId: string): Promise<boolean> => {
+      if (!redisClient.isEnabled()) return false;
+      const revokedFlag = await redisClient.get(`sso:revoked:${sessionId}`);
+      return revokedFlag !== null;
+    });
+
+  if (!isProductionEnv() && !getJwtPublicKey() && !jwksVerifier.isConfigured()) {
     const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
       modulusLength: 2048,
       publicKeyEncoding: { type: 'spki', format: 'pem' },
@@ -91,6 +127,8 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
     delete req.headers['x-user-role'];
     delete req.headers['x-internal-secret'];
     delete req.headers['x-gateway-signature'];
+    delete req.headers['x-gateway-timestamp'];
+    delete req.headers['x-gateway-nonce'];
     delete req.headers['x-tenant-verified'];
     delete req.headers['x-auth-method'];
     delete req.headers['x-federated-provider'];
@@ -137,34 +175,46 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
       }
     });
 
-    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
-    void grpcManager
-      .dispatch(
-        'audit',
-        {
-          method: 'POST',
-          path: '/api/v1/audit/logs',
-          headers: {
-            'content-type': 'application/json',
-            'x-correlation-id': correlationId,
-            'x-internal-secret': internalSecret
-          },
-          body: Buffer.from(payload, 'utf8'),
-          clientIp: req.ip || '',
-          correlationId
-        },
-        {
-          'x-correlation-id': correlationId,
-          'x-gateway-protocol': 'grpc',
-          'x-internal-secret': internalSecret
-        }
-      )
-      .catch((err) => {
-        logger.warn('Unable to forward security event to audit-service', {
-          action: event.action,
-          error: err instanceof Error ? err.message : String(err)
-        });
+    const internalSecret = (() => {
+      try {
+        return getInternalServiceSecret();
+      } catch {
+        return '';
+      }
+    })();
+    const sigHeaders = signGatewayContext({
+      method: 'POST',
+      path: '/api/v1/audit/logs',
+      tenantId: 'default'
+    });
+    const dispatchReq = {
+      method: 'POST',
+      path: '/api/v1/audit/logs',
+      headers: {
+        'content-type': 'application/json',
+        'x-correlation-id': correlationId,
+        'x-gateway-protocol': upstreamTransport,
+        'x-internal-secret': internalSecret,
+        ...sigHeaders
+      },
+      body: Buffer.from(payload, 'utf8'),
+      clientIp: req.ip || '',
+      correlationId
+    };
+    const dispatchPromise = useHttpUpstream
+      ? httpProxy.dispatch('audit', dispatchReq)
+      : grpcManager.dispatch('audit', dispatchReq, {
+        'x-correlation-id': correlationId,
+        'x-gateway-protocol': 'grpc',
+        'x-internal-secret': internalSecret,
+        ...sigHeaders
       });
+    void dispatchPromise.catch((err) => {
+      logger.warn('Unable to forward security event to audit-service', {
+        action: event.action,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    });
   };
 
   const handleGatewayRateLimitViolation = (
@@ -252,6 +302,31 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
           ? (claims.tenantId || mtConfig.defaultTenantId)
           : mtConfig.defaultTenantId;
 
+        const controlCharPattern = /[\u0000-\u001f\u007f]/;
+        const rawClaims = [
+          claims.userId,
+          claims.email,
+          claims.role,
+          claims.tenantId,
+          claims.tenantSlug,
+          claims.authMethod,
+          claims.provider
+        ];
+        if (rawClaims.some((val) => typeof val === 'string' && controlCharPattern.test(val))) {
+          res.status(403).json({
+            status: false,
+            success: false,
+            message: 'Forbidden: Malformed identity claim',
+            data: null,
+            error: {
+              code: 'FORBIDDEN',
+              message: 'Control characters are not permitted in token claims'
+            },
+            errors: [{ code: 'FORBIDDEN', message: 'Control characters are not permitted in token claims' }]
+          });
+          return false;
+        }
+
         if (mtConfig.enabled && requestedTenantId && requestedTenantId !== tokenTenantId) {
           res.status(403).json({
             success: false,
@@ -327,13 +402,15 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
           throw new Error('Malformed JWT structure');
         }
         const alg = complete.header.alg;
-        const expectedAlg = process.env.JWT_ALGORITHM;
+        const kid = complete.header.kid as string | undefined;
+        const configuredAlg = process.env.JWT_ALGORITHM?.trim().toUpperCase();
+        const expectedAlg = isProductionEnv() ? 'RS256' : configuredAlg;
 
         if (expectedAlg === 'RS256') {
           if (alg !== 'RS256') {
             throw new Error(`JWT algorithm mismatch: token header '${alg}' does not match pinned 'RS256'`);
           }
-          const pubKey = (process.env.JWT_PUBLIC_KEY || process.env.IAM_JWT_PUBLIC_KEY)?.replace(/\\n/g, '\n');
+          const pubKey = (await jwksVerifier.getPublicKeyForKid(kid)) || getJwtPublicKey();
           if (!pubKey) {
             throw new Error('RS256 public key is not configured');
           }
@@ -342,18 +419,16 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
           if (alg !== 'HS256') {
             throw new Error(`JWT algorithm mismatch: token header '${alg}' does not match pinned 'HS256'`);
           }
-          const secret = process.env.JWT_SECRET || 'dev-jwt-super-secret-key-for-iam-service-32-chars';
-          decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
+          decoded = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] });
         } else if (!expectedAlg) {
           if (alg === 'RS256') {
-            const pubKey = (process.env.JWT_PUBLIC_KEY || process.env.IAM_JWT_PUBLIC_KEY)?.replace(/\\n/g, '\n');
+            const pubKey = (await jwksVerifier.getPublicKeyForKid(kid)) || getJwtPublicKey();
             if (!pubKey) {
               throw new Error('RS256 public key is not configured');
             }
             decoded = jwt.verify(token, pubKey, { algorithms: ['RS256'] });
-          } else if (alg === 'HS256') {
-            const secret = process.env.JWT_SECRET || 'dev-jwt-super-secret-key-for-iam-service-32-chars';
-            decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
+          } else if (alg === 'HS256' && !isProductionEnv()) {
+            decoded = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] });
           } else {
             throw new Error(`Unsupported token algorithm: ${alg}`);
           }
@@ -380,6 +455,17 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
       }
 
       if (decoded) {
+        if (decoded.sid && (await checkSessionRevoked(String(decoded.sid)))) {
+          res.status(401).json({
+            success: false,
+            status: false,
+            error: {
+              code: 'SESSION_REVOKED',
+              message: 'SSO session has been logged out or revoked'
+            }
+          });
+          return;
+        }
         if (decoded.fgp) {
           const clientFgp = req.header('x-device-fingerprint');
           if (!clientFgp || clientFgp.trim() === '') {
@@ -451,18 +537,27 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
       0,
       { target_service: def.serviceName }
     );
+    metrics.setGauge(
+      'gateway_upstream_circuit_breaker_state',
+      'API Gateway upstream circuit breaker state (0=CLOSED, 1=HALF_OPEN, 2=OPEN)',
+      0,
+      { target_service: def.serviceName, transport: upstreamTransport }
+    );
   }
   app.use(metrics.middleware());
   app.get('/metrics', metrics.metricsHandler());
 
   app.use(correlationIdMiddleware);
+  app.use(createTracingMiddleware('api-gateway'));
   app.use(tenantContextMiddleware());
   app.use(authPropagation);
   app.use(csrfProtectionMiddleware);
   app.use(gatewayRateLimiter);
 
+  const upstreamTransportLabel = useHttpUpstream ? 'http2' : 'grpc+http2';
+
   // Gateway Liveness Check Handler
-  const handleHealth = (req: Request, res: Response) => {
+  const handleHealth = async (req: Request, res: Response) => {
     ApiResponse.success(res, {
       req,
       statusCode: 200,
@@ -470,7 +565,7 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
       data: {
         gateway: 'api-gateway',
         version: 'v1',
-        transport: 'grpc+http2',
+        transport: upstreamTransportLabel,
         status: 'UP',
         uptimeSeconds: Math.floor(process.uptime()),
         timestamp: new Date().toISOString(),
@@ -478,22 +573,24 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
       },
       meta: {
         further_steps: [
-          'Detailed downstream gRPC health available at /api/v1/health/detailed',
+          'Detailed downstream health available at /api/v1/health/detailed',
           'Explore interactive documentation at /api-docs'
         ]
       }
     });
   };
 
-  // Detailed Aggregated Downstream gRPC Health Check Handler
+  // Detailed Aggregated Downstream Health Check Handler
   const handleDetailedHealth = async (req: Request, res: Response) => {
-    const checks: Record<string, GrpcHealthResult> = {};
+    const checks: Record<string, GrpcHealthResult | HttpHealthResult> = {};
     let overallHealthy = true;
 
     const keys = Object.keys(GRPC_SERVICE_DEFINITIONS) as ServiceKey[];
     await Promise.all(
       keys.map(async (key) => {
-        const result = await grpcManager.healthCheck(key, 2000);
+        const result = useHttpUpstream
+          ? await httpProxy.healthCheck(key, 2000)
+          : await grpcManager.healthCheck(key, 2000);
         checks[key] = result;
         if (result.status !== 'UP') {
           overallHealthy = false;
@@ -501,41 +598,57 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
       })
     );
 
+    const breakerMap = Object.fromEntries(
+      keys.map((k) => [
+        k,
+        (useHttpUpstream ? httpProxy.getCircuitBreakerStatus(k)?.status : grpcManager.getCircuitBreakerStatus(k)?.status) ||
+        'CLOSED'
+      ])
+    );
+
     if (overallHealthy) {
       ApiResponse.success(res, {
         req,
         statusCode: 200,
-        message: 'All microservices downstream are operational via gRPC',
+        message: `All microservices downstream are operational via ${upstreamTransport}`,
         data: {
           gateway: 'api-gateway',
           version: 'v1',
-          transport: 'grpc+http2',
+          transport: upstreamTransportLabel,
           services: checks,
-          circuitBreakers: Object.fromEntries(
-            keys.map((k) => [k, grpcManager.getCircuitBreakerStatus(k)?.status || 'CLOSED'])
-          )
+          circuitBreakers: breakerMap
         }
       });
     } else {
       ApiResponse.error(res, {
         req,
         statusCode: 503,
-        message: 'One or more downstream gRPC services are degraded or unavailable',
+        message: `One or more downstream services are degraded or unavailable`,
         errors: Object.entries(checks)
           .filter(([_, v]) => v.status !== 'UP')
           .map(([k, v]) => ({ service: k, status: v.status, target: v.target, error: v.error })),
         meta: {
           debug: { checks },
-          circuitBreakers: Object.fromEntries(
-            keys.map((k) => [k, grpcManager.getCircuitBreakerStatus(k)?.status || 'CLOSED'])
-          ),
+          circuitBreakers: breakerMap,
           further_steps: [
-            'Check individual service gRPC servers and container liveness',
+            'Check individual service HTTP/gRPC servers and container liveness',
             'Verify system health at /api/v1/health/detailed'
           ]
         }
       });
     }
+  };
+
+  const handleReadiness = (req: Request, res: Response) => {
+    if (isServerShuttingDown()) {
+      res.status(503).json({
+        status: 'draining',
+        gateway: 'api-gateway',
+        timestamp: new Date().toISOString()
+      });
+      return;
+    }
+    handleHealth(req, res);
   };
 
   // Priority Health Endpoints (Version-Controlled + Aliases)
@@ -544,8 +657,8 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
   app.get('/api/health', handleHealth);
   app.get('/api/health/detailed', handleDetailedHealth);
   app.get('/health', handleHealth);
-  app.get('/ready', handleHealth);
-  app.get('/live', handleHealth);
+  app.get(['/ready', '/health/ready'], handleReadiness);
+  app.get(['/live', '/health/live'], handleHealth);
   app.get('/health/detailed', handleDetailedHealth);
 
   // CSRF Token Issuance Endpoints
@@ -553,15 +666,37 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
   app.get('/api/csrf-token', handleCsrfTokenEndpoint);
 
   // API Discovery & Metadata Directory Endpoints
+  app.get('/', (req: Request, res: Response) => {
+    ApiResponse.success(res, {
+      req,
+      statusCode: 200,
+      message: `Enterprise Multi-Tenant API Gateway (${upstreamTransport.toUpperCase()} Upstream)`,
+      data: {
+        name: 'Enterprise Multi-Tenant API Gateway',
+        currentVersion: 'v1',
+        supportedVersions: ['v1'],
+        upstreamProtocol: upstreamTransportLabel,
+        endpoints: {
+          api: '/api',
+          v1: '/api/v1',
+          backoffice: '/api/v1/backoffice',
+          health: '/api/v1/health',
+          detailedHealth: '/api/v1/health/detailed',
+          docs: '/api-docs'
+        }
+      }
+    });
+  });
+
   app.get('/api', (req: Request, res: Response) => {
     ApiResponse.success(res, {
       req,
       statusCode: 200,
-      message: 'Enterprise Microservices Platform API Gateway (gRPC Upstream)',
+      message: `Enterprise Microservices Platform API Gateway (${upstreamTransport.toUpperCase()} Upstream)`,
       data: {
         currentVersion: 'v1',
         supportedVersions: ['v1'],
-        upstreamProtocol: 'grpc+http2',
+        upstreamProtocol: upstreamTransportLabel,
         endpoints: {
           v1: '/api/v1',
           backoffice: '/api/v1/backoffice',
@@ -580,7 +715,7 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
       message: 'Enterprise Microservices Platform API v1 Directory',
       data: {
         version: 'v1',
-        upstreamProtocol: 'grpc+http2',
+        upstreamProtocol: upstreamTransportLabel,
         health: '/api/v1/health',
         detailedHealth: '/api/v1/health/detailed',
         docs: '/api-docs',
@@ -617,6 +752,7 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
             ai: '/api/v1/backoffice/ai'
           }
         },
+        upstreamMapping: useHttpUpstream ? httpProxy.getServiceMap() : grpcManager.getServiceMap(),
         grpcMapping: grpcManager.getServiceMap()
       }
     });
@@ -721,7 +857,12 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
     ],
     async (_req: Request, res: Response) => {
       try {
-        const pubKey = (process.env.JWT_PUBLIC_KEY || process.env.IAM_JWT_PUBLIC_KEY)?.replace(/\\n/g, '\n');
+        const upstreamJwks = await jwksVerifier.getJwksDocument();
+        if (upstreamJwks && upstreamJwks.keys.length > 0) {
+          res.status(200).json(upstreamJwks);
+          return;
+        }
+        const pubKey = getJwtPublicKey();
         if (pubKey) {
           const keyObject = crypto.createPublicKey(pubKey);
           const jwk = keyObject.export({ format: 'jwk' }) as any;
@@ -749,9 +890,9 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
   // Raw body parser for transparent byte-for-byte gRPC upstream dispatch
   const rawBodyParser = express.raw({ type: '*/*', limit: '10mb' });
 
-  // Unified gRPC Upstream Dispatcher for all microservices
+  // Unified Upstream Dispatcher (pooled HTTP/2/HTTP keep-alive by default, or gRPC when configured)
   const createGrpcServiceDispatcher = (serviceKey: ServiceKey, serviceName: string) => {
-    const target = grpcManager.getTarget(serviceKey);
+    const target = useHttpUpstream ? httpProxy.getTarget(serviceKey) : grpcManager.getTarget(serviceKey);
 
     return async (req: Request, res: Response): Promise<void> => {
       const mtConfig = getMultiTenancyConfig();
@@ -766,7 +907,10 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
 
       forwardedHeaders['x-correlation-id'] = correlationId;
       forwardedHeaders['x-request-id'] = correlationId;
-      forwardedHeaders['x-gateway-protocol'] = 'grpc';
+      forwardedHeaders['x-gateway-protocol'] = upstreamTransport;
+      if (req.context?.traceparent) {
+        forwardedHeaders['traceparent'] = req.context.traceparent;
+      }
       if (req.ip) {
         const existingFwd = forwardedHeaders['x-forwarded-for'];
         forwardedHeaders['x-forwarded-for'] = existingFwd ? `${existingFwd}, ${req.ip}` : req.ip;
@@ -781,11 +925,13 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
         forwardedHeaders[mtConfig.tenantSlugHeader] = resolvedTenantSlug;
       }
 
-      const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
-      if (req.headers['x-user-id']) {
-        forwardedHeaders['x-user-id'] = req.headers['x-user-id'] as string;
+      const internalSecret = getInternalServiceSecret();
+      const userIdStr = (req.headers['x-user-id'] as string | undefined) || undefined;
+      const userRoleStr = (req.headers['x-user-role'] as string | undefined) || undefined;
+      if (userIdStr) {
+        forwardedHeaders['x-user-id'] = userIdStr;
         forwardedHeaders['x-user-email'] = (req.headers['x-user-email'] || '') as string;
-        forwardedHeaders['x-user-role'] = (req.headers['x-user-role'] || '') as string;
+        forwardedHeaders['x-user-role'] = userRoleStr || '';
         forwardedHeaders['x-tenant-verified'] = (req.headers['x-tenant-verified'] || 'true') as string;
         if (req.headers['x-auth-method']) {
           forwardedHeaders['x-auth-method'] = req.headers['x-auth-method'] as string;
@@ -795,6 +941,15 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
         }
         forwardedHeaders['x-internal-secret'] = internalSecret;
       }
+
+      const gwSig = signGatewayContext({
+        method: req.method,
+        path: req.originalUrl,
+        userId: userIdStr,
+        userRole: userRoleStr,
+        tenantId: resolvedTenantId
+      });
+      Object.assign(forwardedHeaders, gwSig);
 
       if (req.headers['x-device-fingerprint']) {
         forwardedHeaders['x-device-fingerprint'] = req.headers['x-device-fingerprint'] as string;
@@ -809,89 +964,122 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
       const grpcMetadata: Record<string, string> = {
         'x-correlation-id': correlationId,
         'x-request-id': correlationId,
-        'x-gateway-protocol': 'grpc',
-        'x-internal-secret': internalSecret
+        'x-gateway-protocol': upstreamTransport,
+        'x-internal-secret': internalSecret,
+        ...gwSig
       };
+      if (req.context?.traceparent) grpcMetadata['traceparent'] = req.context.traceparent;
       if (resolvedTenantId) grpcMetadata[mtConfig.tenantHeader] = resolvedTenantId;
       if (resolvedTenantSlug) grpcMetadata[mtConfig.tenantSlugHeader] = resolvedTenantSlug;
-      if (req.headers['x-user-id']) {
-        grpcMetadata['x-user-id'] = req.headers['x-user-id'] as string;
-        grpcMetadata['x-user-role'] = (req.headers['x-user-role'] || '') as string;
+      if (userIdStr) {
+        grpcMetadata['x-user-id'] = userIdStr;
+        grpcMetadata['x-user-role'] = userRoleStr || '';
       }
 
       if (req.headers['x-device-fingerprint']) {
         grpcMetadata['x-device-fingerprint'] = req.headers['x-device-fingerprint'] as string;
       }
 
-      const grpcStartNs = process.hrtime.bigint();
-      const recordGrpcTelemetry = (statusCode: number) => {
-        const durationSec = Number(process.hrtime.bigint() - grpcStartNs) / 1e9;
-        const cbStatus = grpcManager.getCircuitBreakerStatus?.(serviceKey)?.status || 'CLOSED';
+      const upstreamStartNs = process.hrtime.bigint();
+      const recordUpstreamTelemetry = (statusCode: number) => {
+        const durationSec = Number(process.hrtime.bigint() - upstreamStartNs) / 1e9;
+        const cbStatus =
+          (useHttpUpstream
+            ? httpProxy.getCircuitBreakerStatus?.(serviceKey)?.status
+            : grpcManager.getCircuitBreakerStatus?.(serviceKey)?.status) || 'CLOSED';
+        const cbNum = cbStatus === 'OPEN' ? 2 : cbStatus === 'HALF_OPEN' ? 1 : 0;
+
         metrics.incCounter(
-          'gateway_grpc_requests_total',
-          'Total downstream gRPC dispatch requests from API Gateway',
+          'gateway_upstream_requests_total',
+          'Total downstream dispatch requests from API Gateway',
           {
             target_service: serviceName,
+            transport: upstreamTransport,
             status_code: String(statusCode),
             circuit_breaker: cbStatus
           }
         );
         metrics.observeHistogram(
-          'gateway_grpc_request_duration_seconds',
-          'Duration of downstream gRPC dispatch calls in seconds',
+          'gateway_upstream_request_duration_seconds',
+          'Duration of downstream dispatch calls in seconds',
           durationSec,
-          { target_service: serviceName }
+          { target_service: serviceName, transport: upstreamTransport }
         );
         metrics.setGauge(
-          'gateway_grpc_circuit_breaker_state',
-          'API Gateway circuit breaker state (0=CLOSED, 1=HALF_OPEN, 2=OPEN)',
-          cbStatus === 'OPEN' ? 2 : cbStatus === 'HALF_OPEN' ? 1 : 0,
-          { target_service: serviceName }
+          'gateway_upstream_circuit_breaker_state',
+          'API Gateway upstream circuit breaker state (0=CLOSED, 1=HALF_OPEN, 2=OPEN)',
+          cbNum,
+          { target_service: serviceName, transport: upstreamTransport }
         );
+
+        if (!useHttpUpstream) {
+          metrics.incCounter(
+            'gateway_grpc_requests_total',
+            'Total downstream gRPC dispatch requests from API Gateway',
+            {
+              target_service: serviceName,
+              status_code: String(statusCode),
+              circuit_breaker: cbStatus
+            }
+          );
+          metrics.observeHistogram(
+            'gateway_grpc_request_duration_seconds',
+            'Duration of downstream gRPC dispatch calls in seconds',
+            durationSec,
+            { target_service: serviceName }
+          );
+          metrics.setGauge(
+            'gateway_grpc_circuit_breaker_state',
+            'API Gateway circuit breaker state (0=CLOSED, 1=HALF_OPEN, 2=OPEN)',
+            cbNum,
+            { target_service: serviceName }
+          );
+        }
       };
 
       try {
-        const upstream = await grpcManager.dispatch(
-          serviceKey,
-          {
-            method: req.method,
-            path: req.originalUrl,
-            headers: forwardedHeaders,
-            body: bodyBuffer,
-            clientIp: req.ip || '',
-            correlationId
-          },
-          grpcMetadata
-        );
+        const dispatchPayload = {
+          method: req.method,
+          path: req.originalUrl,
+          headers: forwardedHeaders,
+          body: bodyBuffer,
+          clientIp: req.ip || '',
+          correlationId
+        };
+
+        const upstream = useHttpUpstream
+          ? await httpProxy.dispatch(serviceKey, dispatchPayload)
+          : await grpcManager.dispatch(serviceKey, dispatchPayload, grpcMetadata);
 
         const upstreamStatus = upstream.statusCode || 200;
-        recordGrpcTelemetry(upstreamStatus);
+        recordUpstreamTelemetry(upstreamStatus);
 
         for (const [hdrKey, hdrVal] of Object.entries(upstream.headers)) {
           const lower = hdrKey.toLowerCase();
-          if (SKIP_FORWARD_RESPONSE_HEADERS.has(lower)) continue;
+          if (SKIP_FORWARD_RESPONSE_HEADERS.has(lower) || lower.startsWith('access-control-')) continue;
           res.setHeader(hdrKey, hdrVal);
         }
 
-        res.setHeader('x-gateway-upstream', `${serviceName}:grpc`);
+        res.setHeader('x-gateway-upstream', `${serviceName}:${upstreamTransport}`);
         res.status(upstreamStatus).send(upstream.body);
       } catch (err: any) {
         const isCircuitBreaker = err?.isCircuitBreakerOpen === true;
-        const isTimeout = err?.code === grpc.status.DEADLINE_EXCEEDED;
+        const isTimeout = err?.isTimeout === true || err?.code === grpc.status.DEADLINE_EXCEEDED;
         const statusCode = isCircuitBreaker ? 503 : isTimeout ? 504 : 502;
         const errorCode = isCircuitBreaker ? 'CIRCUIT_BREAKER_OPEN' : isTimeout ? 'GATEWAY_TIMEOUT' : 'BAD_GATEWAY';
-        recordGrpcTelemetry(statusCode);
+        recordUpstreamTelemetry(statusCode);
         const message = isCircuitBreaker
-          ? `Downstream gRPC service '${serviceName}' circuit breaker is OPEN due to repeated failures`
-          : `Downstream gRPC microservice '${serviceName}' is unavailable or timed out`;
+          ? `Downstream service '${serviceName}' circuit breaker is OPEN due to repeated failures`
+          : `Downstream microservice '${serviceName}' (${upstreamTransport}) is unavailable or timed out`;
 
         if (isCircuitBreaker && err.retryAfterSeconds) {
           res.setHeader('Retry-After', String(err.retryAfterSeconds));
         }
 
-        logger.error(`gRPC dispatch error for ${serviceName}`, err, {
+        logger.error(`Upstream dispatch error for ${serviceName}`, err, {
           url: req.originalUrl,
           target,
+          transport: upstreamTransport,
           grpcCode: err?.code,
           isCircuitBreaker
         });
@@ -906,13 +1094,13 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
                 code: errorCode,
                 service: serviceName,
                 target,
-                message: err?.details || err?.message || 'gRPC connection refused or timed out'
+                message: err?.details || err?.message || 'Upstream connection refused or timed out'
               }
             ],
             meta: {
-              debug: { target, serviceName, transport: 'grpc' },
+              debug: { target, serviceName, transport: upstreamTransport },
               further_steps: [
-                `Ensure ${serviceName} gRPC server is running and reachable at ${target}`,
+                `Ensure ${serviceName} is running and reachable at ${target}`,
                 'Verify system health at /api/v1/health/detailed'
               ]
             }
@@ -1100,5 +1288,5 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
 
   app.use(errorHandlerMiddleware);
 
-  return { app, grpcManager };
+  return { app, grpcManager, httpProxy, upstreamTransport };
 }

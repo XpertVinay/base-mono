@@ -60,12 +60,25 @@ CREATE TABLE IF NOT EXISTS iam.oidc_providers (
     claim_mapping JSONB NOT NULL DEFAULT '{"sub":"sub","email":"email","name":"name","role":"role","groups":"groups","emailVerified":"email_verified"}'::jsonb,
     role_mapping JSONB NOT NULL DEFAULT '{}'::jsonb,
     extra_auth_params JSONB NOT NULL DEFAULT '{}'::jsonb,
+    protocol VARCHAR(32) NOT NULL DEFAULT 'OIDC',
+    end_session_endpoint TEXT,
+    allowed_redirect_uris JSONB NOT NULL DEFAULT '[]'::jsonb,
+    is_system_default BOOLEAN NOT NULL DEFAULT FALSE,
+    inherits_system_config BOOLEAN NOT NULL DEFAULT FALSE,
+    parent_provider_id VARCHAR(36) REFERENCES iam.oidc_providers(id) ON DELETE SET NULL,
+    approval_status VARCHAR(32) NOT NULL DEFAULT 'APPROVED',
+    approved_by VARCHAR(64),
+    approved_at TIMESTAMP WITH TIME ZONE,
+    rejection_reason TEXT,
+    saml_config JSONB NOT NULL DEFAULT '{}'::jsonb,
     is_enabled BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uq_iam_oidc_providers_tenant_slug UNIQUE (tenant_id, slug)
 );
 CREATE INDEX IF NOT EXISTS idx_iam_oidc_providers_tenant ON iam.oidc_providers(tenant_id, is_enabled);
+CREATE INDEX IF NOT EXISTS idx_iam_oidc_providers_system_default ON iam.oidc_providers(is_system_default, is_enabled, approval_status);
+CREATE INDEX IF NOT EXISTS idx_iam_oidc_providers_approval_status ON iam.oidc_providers(approval_status);
 
 CREATE TABLE IF NOT EXISTS iam.federated_identities (
     id VARCHAR(36) PRIMARY KEY,
@@ -98,6 +111,42 @@ CREATE TABLE IF NOT EXISTS iam.oidc_auth_states (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_iam_oidc_states_expires ON iam.oidc_auth_states(expires_at);
+
+CREATE TABLE IF NOT EXISTS iam.sso_sessions (
+    id VARCHAR(64) PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL REFERENCES iam.tenants(id) ON DELETE CASCADE,
+    tenant_slug VARCHAR(100),
+    user_id VARCHAR(36) NOT NULL REFERENCES iam.users(id) ON DELETE CASCADE,
+    auth_method VARCHAR(32) NOT NULL,
+    provider_id VARCHAR(36),
+    provider_slug VARCHAR(100),
+    federated_sub VARCHAR(255),
+    id_token_hint_encrypted TEXT,
+    refresh_token_jti VARCHAR(64) NOT NULL,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    revoked_at TIMESTAMP WITH TIME ZONE,
+    revoked_reason VARCHAR(255),
+    last_activity_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_iam_sso_sessions_user ON iam.sso_sessions(user_id, tenant_id);
+CREATE INDEX IF NOT EXISTS idx_iam_sso_sessions_fed_sub ON iam.sso_sessions(tenant_id, provider_id, federated_sub);
+CREATE INDEX IF NOT EXISTS idx_iam_sso_sessions_expires ON iam.sso_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS iam.sso_handoff_codes (
+    code VARCHAR(128) PRIMARY KEY,
+    session_id VARCHAR(64) NOT NULL REFERENCES iam.sso_sessions(id) ON DELETE CASCADE,
+    tenant_id VARCHAR(64) NOT NULL REFERENCES iam.tenants(id) ON DELETE CASCADE,
+    user_id VARCHAR(36) NOT NULL REFERENCES iam.users(id) ON DELETE CASCADE,
+    target_service VARCHAR(128) NOT NULL,
+    scope VARCHAR(500),
+    code_challenge VARCHAR(256),
+    redirect_uri TEXT,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    consumed_at TIMESTAMP WITH TIME ZONE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_iam_sso_handoff_expires ON iam.sso_handoff_codes(expires_at);
 
 -- 2. Asset
 CREATE SCHEMA IF NOT EXISTS asset;
@@ -161,9 +210,12 @@ CREATE TABLE IF NOT EXISTS scheduler.jobs (
     status VARCHAR(50) NOT NULL DEFAULT 'SCHEDULED',
     last_run_at TIMESTAMP WITH TIME ZONE,
     next_run_at TIMESTAMP WITH TIME ZONE,
+    locked_until TIMESTAMP WITH TIME ZONE,
+    locked_by VARCHAR(128),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_scheduler_tenant ON scheduler.jobs(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_scheduler_due ON scheduler.jobs(status, next_run_at, locked_until);
 INSERT INTO scheduler.jobs (id, tenant_id, name, cron_expression, status)
 VALUES ('job-heartbeat-1', 'default', 'SYSTEM_HEARTBEAT', '*/5 * * * *', 'SCHEDULED')
 ON CONFLICT (id) DO NOTHING;
@@ -188,6 +240,7 @@ CREATE INDEX IF NOT EXISTS idx_orders_tenant_status_created ON orders.orders(ten
 
 CREATE TABLE IF NOT EXISTS orders.order_items (
     id VARCHAR(36) PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL DEFAULT 'default' REFERENCES iam.tenants(id) ON DELETE CASCADE,
     order_id VARCHAR(36) NOT NULL REFERENCES orders.orders(id) ON DELETE CASCADE,
     product_id VARCHAR(36) NOT NULL,
     product_name VARCHAR(255) NOT NULL,
@@ -196,6 +249,7 @@ CREATE TABLE IF NOT EXISTS orders.order_items (
     total_price NUMERIC(12, 2) NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_order_items_order ON orders.order_items(order_id);
+CREATE INDEX IF NOT EXISTS idx_order_items_tenant ON orders.order_items(tenant_id);
 
 -- 7. Transactions
 CREATE SCHEMA IF NOT EXISTS transactions;
@@ -246,6 +300,8 @@ CREATE TABLE IF NOT EXISTS inventory.inventory_items (
     product_id VARCHAR(36) PRIMARY KEY,
     tenant_id VARCHAR(64) NOT NULL DEFAULT 'default',
     sku VARCHAR(100) NOT NULL,
+    name VARCHAR(255) NOT NULL DEFAULT '',
+    unit_price NUMERIC(12, 2) NOT NULL DEFAULT 0,
     available_quantity INT NOT NULL DEFAULT 0,
     reserved_quantity INT NOT NULL DEFAULT 0,
     total_quantity INT NOT NULL DEFAULT 0,
@@ -253,10 +309,14 @@ CREATE TABLE IF NOT EXISTS inventory.inventory_items (
     CONSTRAINT uq_inventory_tenant_sku UNIQUE (tenant_id, sku)
 );
 CREATE INDEX IF NOT EXISTS idx_inventory_tenant ON inventory.inventory_items(tenant_id);
-INSERT INTO inventory.inventory_items (product_id, tenant_id, sku, available_quantity, reserved_quantity, total_quantity)
+INSERT INTO inventory.inventory_items (product_id, tenant_id, sku, name, unit_price, available_quantity, reserved_quantity, total_quantity)
 VALUES 
-  ('prod-1', 'default', 'PROD-SKU-001', 100, 0, 100),
-  ('prod-2', 'default', 'PROD-SKU-002', 50, 0, 50)
+  ('prod-1', 'default', 'PROD-SKU-001', 'Standard Product 1', 100.00, 100, 0, 100),
+  ('prod-2', 'default', 'PROD-SKU-002', 'Standard Product 2', 50.00, 50, 0, 50),
+  ('prod-in-stock', 'default', 'PROD-IN-STOCK', 'In-Stock Product', 100.00, 100, 0, 100),
+  ('prod-laptop', 'default', 'PROD-LAPTOP', 'Enterprise Laptop', 1200.00, 25, 0, 25),
+  ('prod-item-1', 'default', 'PROD-ITEM-1', 'Catalog Item 1', 50.00, 100, 0, 100),
+  ('p1', 'default', 'SKU-P1', 'Catalog P1', 10.00, 100, 0, 100)
 ON CONFLICT (product_id) DO NOTHING;
 
 -- 10. Audit
@@ -503,7 +563,9 @@ VALUES
     ('perm_doc_01', 'document:upload', 'document', 'Upload compliance and property documents', TRUE),
     ('perm_doc_02', 'document:read', 'document', 'Read and download stored documents', TRUE),
     ('perm_doc_03', 'document:verify_legal', 'document', 'Perform legal compliance verification', TRUE),
-    ('perm_doc_04', 'document:reject', 'document', 'Reject invalid documents', TRUE)
+    ('perm_doc_04', 'document:reject', 'document', 'Reject invalid documents', TRUE),
+    ('perm_aud_01', 'audit:read', 'audit', 'Read immutable audit logs', TRUE),
+    ('perm_ord_01', 'orders:read', 'orders', 'Read customer and backoffice orders', TRUE)
 ON CONFLICT (name) DO NOTHING;
 
 -- Seed Default Roles
@@ -567,3 +629,336 @@ WHERE name IN (
     'property:read', 'document:read'
 )
 ON CONFLICT DO NOTHING;
+
+
+-- ==========================================================
+-- 14. Transactional Outbox & Idempotent Consumer Tables
+-- ==========================================================
+DO $$
+DECLARE
+    s TEXT;
+    schemas TEXT[] := ARRAY[
+        'iam', 'asset', 'app_config', 'notification', 'scheduler',
+        'orders', 'transactions', 'search', 'inventory', 'audit',
+        'ai', 'organizations', 'rbac'
+    ];
+BEGIN
+    FOREACH s IN ARRAY schemas LOOP
+        EXECUTE format(
+            'CREATE TABLE IF NOT EXISTS %I.outbox_events (
+                id VARCHAR(64) PRIMARY KEY,
+                tenant_id VARCHAR(64) NOT NULL DEFAULT ''default'',
+                aggregate_id VARCHAR(128) NOT NULL,
+                routing_key VARCHAR(150) NOT NULL,
+                event_name VARCHAR(150) NOT NULL,
+                payload JSONB NOT NULL,
+                version INT NOT NULL DEFAULT 1,
+                status VARCHAR(24) NOT NULL DEFAULT ''PENDING'',
+                attempts INT NOT NULL DEFAULT 0,
+                next_attempt_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                published_at TIMESTAMP WITH TIME ZONE,
+                last_error TEXT,
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )', s
+        );
+        EXECUTE format(
+            'CREATE INDEX IF NOT EXISTS idx_%s_outbox_pending ON %I.outbox_events(status, next_attempt_at, created_at) WHERE status IN (''PENDING'', ''FAILED'')',
+            s, s
+        );
+        EXECUTE format(
+            'CREATE TABLE IF NOT EXISTS %I.processed_events (
+                event_id VARCHAR(64) PRIMARY KEY,
+                tenant_id VARCHAR(64) NOT NULL DEFAULT ''default'',
+                event_name VARCHAR(150) NOT NULL,
+                processed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )', s
+        );
+    END LOOP;
+END $$;
+
+
+-- ==========================================================
+-- 15. Least-Privilege Non-Superuser Service Roles (NOBYPASSRLS)
+-- ==========================================================
+DO $$
+DECLARE
+    r TEXT;
+    roles TEXT[] := ARRAY[
+        'svc_iam', 'svc_asset', 'svc_config', 'svc_notification', 'svc_scheduler',
+        'svc_orders', 'svc_transactions', 'svc_search', 'svc_inventory', 'svc_audit',
+        'svc_ai', 'svc_ai_ro', 'svc_organizations', 'svc_rbac'
+    ];
+BEGIN
+    FOREACH r IN ARRAY roles LOOP
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+            EXECUTE format('CREATE ROLE %I LOGIN NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD %L', r, 'svc_local_dev_password_32chars');
+        ELSE
+            EXECUTE format('ALTER ROLE %I WITH LOGIN NOBYPASSRLS NOCREATEDB NOCREATEROLE', r);
+        END IF;
+    END LOOP;
+END $$;
+
+-- Per-Service Strict Schema Isolation Grants
+GRANT USAGE ON SCHEMA iam TO svc_iam;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA iam TO svc_iam;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA iam TO svc_iam;
+
+GRANT USAGE ON SCHEMA asset TO svc_asset;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA asset TO svc_asset;
+
+GRANT USAGE ON SCHEMA app_config TO svc_config;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA app_config TO svc_config;
+
+GRANT USAGE ON SCHEMA notification TO svc_notification;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA notification TO svc_notification;
+
+GRANT USAGE ON SCHEMA scheduler TO svc_scheduler;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA scheduler TO svc_scheduler;
+
+GRANT USAGE ON SCHEMA orders TO svc_orders;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA orders TO svc_orders;
+
+GRANT USAGE ON SCHEMA transactions TO svc_transactions;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA transactions TO svc_transactions;
+
+GRANT USAGE ON SCHEMA search TO svc_search;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA search TO svc_search;
+
+GRANT USAGE ON SCHEMA inventory TO svc_inventory;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA inventory TO svc_inventory;
+
+GRANT USAGE ON SCHEMA audit TO svc_audit;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA audit TO svc_audit;
+
+GRANT USAGE ON SCHEMA ai TO svc_ai;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ai TO svc_ai;
+
+GRANT USAGE ON SCHEMA organizations TO svc_organizations;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA organizations TO svc_organizations;
+
+GRANT USAGE ON SCHEMA rbac TO svc_rbac;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA rbac TO svc_rbac;
+
+-- Dedicated Read-Only Role for AI Service Internal DB MCP Tool (Excludes iam, organizations, rbac)
+GRANT USAGE ON SCHEMA orders, inventory, transactions, search, notification, asset, audit, app_config, scheduler, ai TO svc_ai_ro;
+GRANT SELECT ON ALL TABLES IN SCHEMA orders, inventory, transactions, search, notification, asset, audit, app_config, scheduler, ai TO svc_ai_ro;
+
+
+-- ==========================================================
+-- 16. Mandatory PostgreSQL Row-Level Security (FORCE RLS)
+-- ==========================================================
+-- Helper macro: strict tenant_id = current_setting('app.current_tenant_id', true)
+DO $$
+DECLARE
+    tbl TEXT;
+    strict_tables TEXT[] := ARRAY[
+        'iam.users',
+        'iam.federated_identities',
+        'iam.oidc_auth_states',
+        'iam.sso_sessions',
+        'iam.sso_handoff_codes',
+        'iam.outbox_events',
+        'iam.processed_events',
+        'asset.assets',
+        'asset.outbox_events',
+        'asset.processed_events',
+        'app_config.outbox_events',
+        'app_config.processed_events',
+        'notification.notifications',
+        'notification.outbox_events',
+        'notification.processed_events',
+        'scheduler.jobs',
+        'scheduler.outbox_events',
+        'scheduler.processed_events',
+        'orders.orders',
+        'orders.order_items',
+        'orders.outbox_events',
+        'orders.processed_events',
+        'transactions.transactions',
+        'transactions.outbox_events',
+        'transactions.processed_events',
+        'search.search_index',
+        'search.outbox_events',
+        'search.processed_events',
+        'inventory.inventory_items',
+        'inventory.outbox_events',
+        'inventory.processed_events',
+        'audit.audit_logs',
+        'audit.outbox_events',
+        'audit.processed_events',
+        'ai.mcp_tools',
+        'ai.tool_invocations',
+        'ai.outbox_events',
+        'ai.processed_events',
+        'organizations.outbox_events',
+        'organizations.processed_events',
+        'rbac.user_roles',
+        'rbac.outbox_events',
+        'rbac.processed_events'
+    ];
+BEGIN
+    FOREACH tbl IN ARRAY strict_tables LOOP
+        EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', tbl);
+        EXECUTE format('ALTER TABLE %s FORCE ROW LEVEL SECURITY', tbl);
+        EXECUTE format('DROP POLICY IF EXISTS tenant_isolation_policy ON %s', tbl);
+        EXECUTE format(
+            'CREATE POLICY tenant_isolation_policy ON %s
+             USING (
+               tenant_id = current_setting(''app.current_tenant_id'', true)
+               OR current_setting(''app.system_bypass'', true) = ''true''
+             )
+             WITH CHECK (
+               tenant_id = current_setting(''app.current_tenant_id'', true)
+               OR current_setting(''app.system_bypass'', true) = ''true''
+             )', tbl
+        );
+    END LOOP;
+END $$;
+
+-- app_config.settings: Tenants may read non-encrypted 'default' platform defaults, but never encrypted secrets or cross-tenant rows
+ALTER TABLE app_config.settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_config.settings FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS config_tenant_read_policy ON app_config.settings;
+DROP POLICY IF EXISTS config_tenant_write_policy ON app_config.settings;
+CREATE POLICY config_tenant_read_policy ON app_config.settings
+  FOR SELECT
+  USING (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR (tenant_id = 'default' AND is_encrypted = FALSE)
+    OR current_setting('app.system_bypass', true) = 'true'
+  );
+CREATE POLICY config_tenant_write_policy ON app_config.settings
+  FOR ALL
+  USING (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.system_bypass', true) = 'true'
+  )
+  WITH CHECK (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.system_bypass', true) = 'true'
+  );
+
+-- iam.oidc_providers: Tenants may read platform-approved system default providers, but only mutate own tenant
+ALTER TABLE iam.oidc_providers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE iam.oidc_providers FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS oidc_providers_read_policy ON iam.oidc_providers;
+DROP POLICY IF EXISTS oidc_providers_write_policy ON iam.oidc_providers;
+CREATE POLICY oidc_providers_read_policy ON iam.oidc_providers
+  FOR SELECT
+  USING (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR is_system_default = TRUE
+    OR current_setting('app.system_bypass', true) = 'true'
+  );
+CREATE POLICY oidc_providers_write_policy ON iam.oidc_providers
+  FOR ALL
+  USING (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.system_bypass', true) = 'true'
+  )
+  WITH CHECK (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.system_bypass', true) = 'true'
+  );
+
+-- ai.mcp_providers: Tenants may read built-in default providers, only mutate own tenant
+ALTER TABLE ai.mcp_providers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ai.mcp_providers FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS mcp_providers_read_policy ON ai.mcp_providers;
+DROP POLICY IF EXISTS mcp_providers_write_policy ON ai.mcp_providers;
+CREATE POLICY mcp_providers_read_policy ON ai.mcp_providers
+  FOR SELECT
+  USING (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR (is_builtin = TRUE AND tenant_id = 'default')
+    OR current_setting('app.system_bypass', true) = 'true'
+  );
+CREATE POLICY mcp_providers_write_policy ON ai.mcp_providers
+  FOR ALL
+  USING (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.system_bypass', true) = 'true'
+  )
+  WITH CHECK (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.system_bypass', true) = 'true'
+  );
+
+-- rbac.roles & rbac.role_permissions: Tenants may read system roles from 'default', only mutate own tenant
+ALTER TABLE rbac.roles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE rbac.roles FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS rbac_roles_read_policy ON rbac.roles;
+DROP POLICY IF EXISTS rbac_roles_write_policy ON rbac.roles;
+CREATE POLICY rbac_roles_read_policy ON rbac.roles
+  FOR SELECT
+  USING (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR (is_system = TRUE AND tenant_id = 'default')
+    OR current_setting('app.system_bypass', true) = 'true'
+  );
+CREATE POLICY rbac_roles_write_policy ON rbac.roles
+  FOR ALL
+  USING (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.system_bypass', true) = 'true'
+  )
+  WITH CHECK (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.system_bypass', true) = 'true'
+  );
+
+ALTER TABLE rbac.role_permissions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE rbac.role_permissions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS rbac_role_perms_read_policy ON rbac.role_permissions;
+DROP POLICY IF EXISTS rbac_role_perms_write_policy ON rbac.role_permissions;
+CREATE POLICY rbac_role_perms_read_policy ON rbac.role_permissions
+  FOR SELECT
+  USING (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR EXISTS (
+      SELECT 1 FROM rbac.roles r
+      WHERE r.id = role_id AND r.is_system = TRUE AND r.tenant_id = 'default'
+    )
+    OR current_setting('app.system_bypass', true) = 'true'
+  );
+CREATE POLICY rbac_role_perms_write_policy ON rbac.role_permissions
+  FOR ALL
+  USING (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.system_bypass', true) = 'true'
+  )
+  WITH CHECK (
+    tenant_id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.system_bypass', true) = 'true'
+  );
+
+-- organizations.organizations & organizations.organization_members
+ALTER TABLE organizations.organizations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE organizations.organizations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS org_tenant_isolation ON organizations.organizations;
+CREATE POLICY org_tenant_isolation ON organizations.organizations
+  USING (
+    id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.current_tenant_id', true) = 'default'
+    OR current_setting('app.system_bypass', true) = 'true'
+  )
+  WITH CHECK (
+    id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.current_tenant_id', true) = 'default'
+    OR current_setting('app.system_bypass', true) = 'true'
+  );
+
+ALTER TABLE organizations.organization_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE organizations.organization_members FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS org_members_tenant_isolation ON organizations.organization_members;
+CREATE POLICY org_members_tenant_isolation ON organizations.organization_members
+  USING (
+    organization_id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.current_tenant_id', true) = 'default'
+    OR current_setting('app.system_bypass', true) = 'true'
+  )
+  WITH CHECK (
+    organization_id = current_setting('app.current_tenant_id', true)
+    OR current_setting('app.current_tenant_id', true) = 'default'
+    OR current_setting('app.system_bypass', true) = 'true'
+  );

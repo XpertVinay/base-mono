@@ -59,6 +59,8 @@ class MockConfigRepository implements IConfigRepository {
 }
 
 test('Config Service: AES-256-GCM encryption, masking, and multi-tenant override resolution', async () => {
+  process.env.DATA_ENCRYPTION_KEY =
+    process.env.DATA_ENCRYPTION_KEY || 'test-config-encryption-key-32-chars!!';
   const repo = new MockConfigRepository();
   const setUseCase = new SetConfigUseCase(repo);
   const getQuery = new GetConfigQuery(repo);

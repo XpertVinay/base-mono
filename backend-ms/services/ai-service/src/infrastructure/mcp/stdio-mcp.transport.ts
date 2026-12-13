@@ -3,6 +3,9 @@ import path from 'node:path';
 import { IMcpTransport } from './mcp-transport.interface.js';
 import { JsonRpcNotification, JsonRpcRequest, JsonRpcResponse } from './mcp-jsonrpc.types.js';
 import { logger } from '../../shared/infrastructure/logger.js';
+import { isProductionEnv } from '../../shared/infrastructure/config/secrets.config.js';
+
+const SAFE_STDIO_ENV_ALLOWLIST = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'NODE_ENV'] as const;
 
 export interface StdioTransportOptions {
   command: string;
@@ -29,11 +32,12 @@ export class StdioMcpTransport implements IMcpTransport {
   }
 
   private assertCommandAllowed(): void {
-    if (process.env.MCP_ALLOW_STDIO === 'false') {
-      throw new Error('STDIO MCP transport is disabled by MCP_ALLOW_STDIO=false');
+    if (process.env.MCP_ALLOW_STDIO === 'false' || (isProductionEnv() && process.env.MCP_ALLOW_STDIO !== 'true')) {
+      throw new Error('STDIO MCP transport is disabled in this environment');
     }
 
-    const allowedRaw = process.env.MCP_STDIO_ALLOWED_COMMANDS || 'node,npx,uvx,python,python3';
+    const defaultCommands = isProductionEnv() ? 'node,python3' : 'node,python,python3';
+    const allowedRaw = process.env.MCP_STDIO_ALLOWED_COMMANDS || defaultCommands;
     const allowed = new Set(
       allowedRaw
         .split(',')
@@ -95,10 +99,17 @@ export class StdioMcpTransport implements IMcpTransport {
     this.assertCommandAllowed();
     this.assertArgumentsSafe();
 
+    const safeEnv: Record<string, string> = {};
+    for (const key of SAFE_STDIO_ENV_ALLOWLIST) {
+      if (process.env[key]) {
+        safeEnv[key] = process.env[key]!;
+      }
+    }
+
     const child = spawn(this.options.command, this.options.args || [], {
       cwd: this.options.cwd || process.cwd(),
       env: {
-        ...process.env,
+        ...safeEnv,
         ...(this.options.env || {})
       },
       stdio: ['pipe', 'pipe', 'pipe']

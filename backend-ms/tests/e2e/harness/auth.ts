@@ -46,6 +46,11 @@ export class AuthHelper {
    * Generates or returns cached RS256 key pair for JWKS
    */
   static getRsaKeyPair(): { publicKey: string; privateKey: string } {
+    const envPriv = process.env.JWT_PRIVATE_KEY?.trim()?.replace(/\\n/g, '\n');
+    const envPub = process.env.JWT_PUBLIC_KEY?.trim()?.replace(/\\n/g, '\n');
+    if (envPriv && envPub) {
+      return { publicKey: envPub, privateKey: envPriv };
+    }
     if (!this.rsaKeys) {
       const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
         modulusLength: 2048,
@@ -68,7 +73,7 @@ export class AuthHelper {
       keyId?: string;
     } = {}
   ): string {
-    const algorithm = (options.algorithm || 'HS256') as any;
+    const algorithm = (options.algorithm || process.env.JWT_ALGORITHM || 'HS256') as any;
     const expiresIn = options.expiresIn || '1h';
 
     if (algorithm === 'RS256') {
@@ -76,7 +81,7 @@ export class AuthHelper {
       return jwt.sign(claims, privateKey, {
         algorithm: 'RS256',
         expiresIn,
-        keyid: options.keyId || 'key-rs256-1'
+        keyid: options.keyId || process.env.JWT_KEY_ID || 'key-rs256-1'
       });
     }
 
