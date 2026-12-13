@@ -9,8 +9,7 @@ export class PostgresTransactionRepository implements ITransactionRepository {
       `SELECT id, tenant_id, reference_id, user_id, type, status, amount, currency, payment_method, 
               failure_reason, provider, provider_session_id, provider_transaction_id, redirect_url, created_at, updated_at
        FROM transactions.transactions
-       WHERE id = $1 AND (tenant_id = $2 OR tenant_id = 'default')
-       ORDER BY CASE WHEN tenant_id = $2 THEN 0 ELSE 1 END
+       WHERE id = $1 AND tenant_id = $2
        LIMIT 1`,
       [id, tid]
     );
@@ -24,7 +23,7 @@ export class PostgresTransactionRepository implements ITransactionRepository {
       `SELECT id, tenant_id, reference_id, user_id, type, status, amount, currency, payment_method, 
               failure_reason, provider, provider_session_id, provider_transaction_id, redirect_url, created_at, updated_at
        FROM transactions.transactions
-       WHERE reference_id = $1 AND (tenant_id = $2 OR tenant_id = 'default')
+       WHERE reference_id = $1 AND tenant_id = $2
        ORDER BY created_at DESC`,
       [referenceId, tid]
     );
@@ -37,7 +36,7 @@ export class PostgresTransactionRepository implements ITransactionRepository {
       `SELECT id, tenant_id, reference_id, user_id, type, status, amount, currency, payment_method, 
               failure_reason, provider, provider_session_id, provider_transaction_id, redirect_url, created_at, updated_at
        FROM transactions.transactions
-       WHERE provider_session_id = $1 AND (tenant_id = $2 OR tenant_id = 'default')
+       WHERE provider_session_id = $1 AND tenant_id = $2
        LIMIT 1`,
       [sessionId, tid]
     );
@@ -51,7 +50,7 @@ export class PostgresTransactionRepository implements ITransactionRepository {
     const limit = Math.max(1, Math.min(100, options.limit || 20));
     const offset = (page - 1) * limit;
 
-    const conditions: string[] = ["(tenant_id = $1 OR tenant_id = 'default')"];
+    const conditions: string[] = ["tenant_id = $1"];
     const params: any[] = [tid];
 
     if (options.status) {
@@ -133,7 +132,7 @@ export class PostgresTransactionRepository implements ITransactionRepository {
       `UPDATE transactions.transactions
        SET status = $2, failure_reason = $3, provider = $4, provider_session_id = $5,
            provider_transaction_id = $6, redirect_url = $7, updated_at = $8, payment_method = $9
-       WHERE id = $1 AND (tenant_id = $10 OR tenant_id = 'default')`,
+       WHERE id = $1 AND tenant_id = $10`,
       [
         transaction.id,
         transaction.status,
@@ -149,10 +148,33 @@ export class PostgresTransactionRepository implements ITransactionRepository {
     );
   }
 
+  async updateAtomic(transaction: Transaction, expectedStatus: TransactionStatus = 'PENDING'): Promise<boolean> {
+    const res = await dbPool.query(
+      `UPDATE transactions.transactions
+       SET status = $2, failure_reason = $3, provider = $4, provider_session_id = $5,
+           provider_transaction_id = $6, redirect_url = $7, updated_at = $8, payment_method = $9
+       WHERE id = $1 AND tenant_id = $10 AND status = $11`,
+      [
+        transaction.id,
+        transaction.status,
+        transaction.failureReason,
+        transaction.provider,
+        transaction.providerSessionId,
+        transaction.providerTransactionId,
+        transaction.redirectUrl,
+        transaction.updatedAt,
+        transaction.paymentMethod,
+        transaction.tenantId,
+        expectedStatus
+      ]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
   async delete(id: string, tenantId?: string): Promise<boolean> {
     const tid = tenantId || 'default';
     const res = await dbPool.query(
-      'DELETE FROM transactions.transactions WHERE id = $1 AND (tenant_id = $2 OR tenant_id = \'default\')',
+      "DELETE FROM transactions.transactions WHERE id = $1 AND tenant_id = $2 AND status != 'SUCCESS'",
       [id, tid]
     );
     return (res.rowCount ?? 0) > 0;

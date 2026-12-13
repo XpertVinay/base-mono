@@ -32,10 +32,16 @@ export class SearchGrpcClient implements ISearchGatewayPort {
     );
   }
 
-  async search(query: string, type?: string): Promise<SearchResultItemDto[]> {
+  async search(query: string, type?: string, tenantId?: string): Promise<SearchResultItemDto[]> {
     const deadline = new Date(Date.now() + this.timeoutMs);
+    const metadata = new grpc.Metadata();
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+    metadata.set('x-internal-secret', internalSecret);
+    if (tenantId) {
+      metadata.set('x-tenant-id', tenantId);
+    }
     return new Promise((resolve, reject) => {
-      this.client.Search({ query, type: type || '' }, { deadline }, (err: grpc.ServiceError | null, response: any) => {
+      this.client.Search({ query, type: type || '', tenantId: tenantId || '' }, metadata, { deadline }, (err: grpc.ServiceError | null, response: any) => {
         if (err) {
           return reject(new Error(`SearchService.Search gRPC failed: ${err.details || err.message}`));
         }

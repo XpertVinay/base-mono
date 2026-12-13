@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import {
@@ -34,11 +35,13 @@ export class ConfigController {
 
   private isAuthorizedToDecrypt(req: Request): boolean {
     const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
-    return (
-      req.user?.role === 'ADMIN' ||
-      req.header('x-internal-secret') === internalSecret ||
-      process.env.NODE_ENV !== 'production'
+    const clientSecret = req.header('x-internal-secret');
+    const hasValidInternalSecret = Boolean(
+      clientSecret &&
+      clientSecret.length === internalSecret.length &&
+      crypto.timingSafeEqual(Buffer.from(clientSecret, 'utf8'), Buffer.from(internalSecret, 'utf8'))
     );
+    return req.user?.role === 'ADMIN' || hasValidInternalSecret;
   }
 
   getAll = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -105,7 +108,21 @@ export class ConfigController {
         key: paramKey || req.body?.key
       };
       const validated = setConfigSchema.parse(raw);
-      const tenantId = validated.tenantId || this.getTenantId(req);
+
+      const callerTenantId = req.tenant?.tenantId || req.user?.tenantId || (req.header('x-tenant-id') as string) || 'default';
+      const isPlatformAdmin = req.user?.role === 'ADMIN' && (!req.user?.tenantId || req.user.tenantId === 'default');
+
+      if (validated.tenantId && validated.tenantId !== callerTenantId && !isPlatformAdmin) {
+        ApiResponse.error(res, {
+          req,
+          statusCode: 403,
+          message: 'Access denied: You cannot configure settings for another tenant',
+          errors: [{ code: 'FORBIDDEN', message: 'Cross-tenant configuration forbidden' }]
+        });
+        return;
+      }
+
+      const tenantId = isPlatformAdmin && validated.tenantId ? validated.tenantId : callerTenantId;
       const result = await this.setUseCase.execute({ ...validated, tenantId });
 
       ApiResponse.success(res, {

@@ -251,11 +251,11 @@ test('API Gateway routes all 11 services over gRPC HTTP/2 and aggregates gRPC he
     }
 
     // 3. JWT auth + header spoofing prevention + gRPC dispatch to ALL 10 services
-    const jwtSecret = process.env.JWT_SECRET || 'dev-jwt-super-secret-key-for-iam-service-32-chars';
+    const privKey = process.env.JWT_PRIVATE_KEY!;
     const token = jwt.sign(
       { sub: 'user-123', email: 'alice@example.com', role: 'ADMIN', tenantId: 'tenant-alpha' },
-      jwtSecret,
-      { expiresIn: '1h' }
+      privKey,
+      { algorithm: 'RS256', expiresIn: '1h' }
     );
 
     const routeChecks: Array<{ key: ServiceKey; method: string; path: string; body?: any }> = [
@@ -475,11 +475,11 @@ test('Real gRPC servers for all 11 microservices connect through API Gateway', a
     assert.equal(unauthNotifV1TrailingSlashRes.headers['x-gateway-upstream'], 'notification-service:grpc');
 
     // Non-admin role reaches RBAC check on /api/notifications/ -> 403 FORBIDDEN (not 404)
-    const jwtSecret = process.env.JWT_SECRET || 'dev-jwt-super-secret-key-for-iam-service-32-chars';
+    const privKey = process.env.JWT_PRIVATE_KEY!;
     const userToken = jwt.sign(
       { sub: 'user-1', email: 'user@example.com', role: 'USER', tenantId: 'default' },
-      jwtSecret,
-      { expiresIn: '1h' }
+      privKey,
+      { algorithm: 'RS256', expiresIn: '1h' }
     );
     const forbiddenNotifRes = await invokeGateway(app, 'GET', '/api/notifications/', {
       headers: { authorization: `Bearer ${userToken}` }
@@ -490,8 +490,8 @@ test('Real gRPC servers for all 11 microservices connect through API Gateway', a
     // 5. Real Zod validation over gRPC for config-service (ADMIN JWT propagated via gateway)
     const adminToken = jwt.sign(
       { sub: 'admin-1', email: 'admin@example.com', role: 'ADMIN', tenantId: 'default' },
-      jwtSecret,
-      { expiresIn: '1h' }
+      privKey,
+      { algorithm: 'RS256', expiresIn: '1h' }
     );
     const badConfigRes = await invokeGateway(app, 'POST', '/api/v1/config', {
       headers: { authorization: `Bearer ${adminToken}` },

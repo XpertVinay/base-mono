@@ -5,6 +5,7 @@ import compression from 'compression';
 import { correlationIdMiddleware } from './shared/presentation/request-context.js';
 import { tenantContextMiddleware } from './shared/presentation/tenant.middleware.js';
 import { rateLimiter } from './shared/presentation/rate-limiter.middleware.js';
+import { createServiceMetrics } from './shared/presentation/metrics.middleware.js';
 import { errorHandlerMiddleware, NotFoundError } from './shared/presentation/error-handler.middleware.js';
 import { requireAuth, requireRole } from './shared/presentation/auth.middleware.js';
 import { IUserRepository } from './domain/repositories/user-repository.interface.js';
@@ -116,8 +117,16 @@ export function createApp(deps: IamAppDependencies = {}): {
 
   app.set('trust proxy', 1);
   app.use(helmet());
-  app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
+  const corsOrigin = process.env.CORS_ORIGIN
+    ? (process.env.CORS_ORIGIN.includes(',') ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim()) : process.env.CORS_ORIGIN)
+    : process.env.NODE_ENV === 'production'
+      ? false
+      : '*';
+  app.use(cors({ origin: corsOrigin, credentials: true }));
   app.use(compression());
+  const metrics = createServiceMetrics('iam-service');
+  app.use(metrics.middleware());
+  app.get('/metrics', metrics.metricsHandler());
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: true, limit: '1mb' }));
   app.use(correlationIdMiddleware);

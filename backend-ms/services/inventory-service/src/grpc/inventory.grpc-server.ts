@@ -79,7 +79,7 @@ export function startInventoryGrpcServer(
       const requestId = `grpc-inv-${Date.now()}`;
       try {
         const { productId, quantity, orderId } = call.request;
-        const tenantId = call.metadata?.get('x-tenant-id')?.[0]?.toString() || 'default';
+        const tenantId = call.metadata?.get('x-tenant-id')?.[0]?.toString() || call.request?.tenantId || 'default';
         const reserved = await repo.reserveAtomic(productId, quantity, tenantId);
 
         if (!reserved) {

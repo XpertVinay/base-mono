@@ -2,7 +2,7 @@ import { IExternalApiPort, ISearchGatewayPort } from '../../application/ports/in
 import { McpCallResult, McpToolSpec } from '../../application/ports/mcp-client.port.js';
 import { IMcpProviderAdapter, ProviderExecutionContext } from '../../application/ports/provider-adapter.port.js';
 import { McpProvider } from '../../domain/entities/mcp-provider.entity.js';
-import { applyAuthHeaders } from './external-api-mcp.adapter.js';
+import { applyAuthHeaders, validateHostNotPrivateOrLoopback } from './external-api-mcp.adapter.js';
 
 export class SearchMcpAdapter implements IMcpProviderAdapter {
   readonly adapterId = 'search-mcp-adapter';
@@ -106,7 +106,7 @@ export class SearchMcpAdapter implements IMcpProviderAdapter {
     }
 
     if (toolName === 'query_internal') {
-      const items = await this.searchGateway.search(args.query, args.type);
+      const items = await this.searchGateway.search(args.query, args.type, ctx.tenantId);
       return {
         isError: false,
         content: [{ type: 'json', data: items }],
@@ -115,8 +115,13 @@ export class SearchMcpAdapter implements IMcpProviderAdapter {
     }
 
     if (toolName === 'federated_search') {
+      if (args.externalSearchUrl) {
+        const parsed = new URL(args.externalSearchUrl);
+        await validateHostNotPrivateOrLoopback(parsed.hostname);
+      }
+
       const internalPromise = this.searchGateway
-        .search(args.query, args.type)
+        .search(args.query, args.type, ctx.tenantId)
         .then(items => ({ ok: true as const, items }))
         .catch(err => ({ ok: false as const, error: err.message, items: [] as any[] }));
 

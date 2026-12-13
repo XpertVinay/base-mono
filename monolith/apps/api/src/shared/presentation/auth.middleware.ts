@@ -18,6 +18,7 @@ declare global {
   namespace Express {
     interface Request {
       user?: AuthenticatedUser;
+      authType?: 'bearer' | 'cookie';
     }
   }
 }
@@ -42,6 +43,7 @@ export function authenticate(req: Request, _res: Response, next: NextFunction): 
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     token = authHeader.substring(7);
+    (req as any).authType = 'bearer';
   } else if (req.headers.cookie) {
     // Hardened Web Cookie extraction fallback (e.g. auth_token=... or accessToken=...)
     const cookies = req.headers.cookie.split(';');
@@ -49,6 +51,7 @@ export function authenticate(req: Request, _res: Response, next: NextFunction): 
       const [name, val] = cookie.trim().split('=');
       if ((name === 'auth_token' || name === 'accessToken') && val) {
         token = decodeURIComponent(val);
+        (req as any).authType = 'cookie';
         break;
       }
     }

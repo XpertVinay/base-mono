@@ -43,17 +43,29 @@ export function startIamGrpcServer(
 
       try {
         const complete = jwt.decode(token, { complete: true }) as any;
-        const alg = complete?.header?.alg;
+        if (!complete || !complete.header) {
+          throw new Error('Malformed token structure');
+        }
+        const alg = complete.header.alg;
+        const expectedAlg = process.env.JWT_ALGORITHM || 'RS256';
 
         let decoded: any;
-        if (alg === 'RS256') {
+        if (expectedAlg === 'RS256') {
+          if (alg !== 'RS256') {
+            throw new Error(`JWT algorithm mismatch: token algorithm '${alg}' does not match pinned 'RS256'`);
+          }
           const pubKey = (process.env.JWT_PUBLIC_KEY || process.env.IAM_JWT_PUBLIC_KEY)?.replace(/\\n/g, '\n');
           if (!pubKey) {
             throw new Error('RS256 public key is not configured');
           }
           decoded = jwt.verify(token, pubKey, { algorithms: ['RS256'] });
-        } else {
+        } else if (expectedAlg === 'HS256') {
+          if (alg !== 'HS256') {
+            throw new Error(`JWT algorithm mismatch: token algorithm '${alg}' does not match pinned 'HS256'`);
+          }
           decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
+        } else {
+          throw new Error(`Unsupported token algorithm configured: ${expectedAlg}`);
         }
         const userId = decoded.sub || decoded.id;
         const email = decoded.email || '';

@@ -122,7 +122,7 @@ export class TransactionController {
       }
 
       const validated = initiateSchema.parse(req.body);
-      const tenantId = validated.tenantId || this.getTenantId(req);
+      const tenantId = (req.user?.role === 'ADMIN' && validated.tenantId) ? validated.tenantId : this.getTenantId(req);
 
       const result = await this.initiateUseCase.execute({ ...validated, userId, tenantId });
       if (result.isFailure) {
@@ -396,9 +396,11 @@ export class TransactionController {
 
       const result = await this.deleteUseCase.execute({ id, tenantId });
       if (result.isFailure) {
+        const isBlocked = result.getError().toLowerCase().includes('cannot delete') ||
+                          result.getError().toLowerCase().includes('completed');
         ApiResponse.error(res, {
           req,
-          statusCode: 404,
+          statusCode: isBlocked ? 400 : 404,
           message: result.getError(),
           errors: [{ code: 'TRANSACTION_DELETE_FAILED', message: result.getError() }]
         });

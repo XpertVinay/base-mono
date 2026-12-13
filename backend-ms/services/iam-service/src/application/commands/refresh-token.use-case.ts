@@ -43,24 +43,30 @@ export class RefreshTokenUseCase implements UseCase<RefreshTokenCommand, AuthTok
       return Result.fail('User account not found or disabled');
     }
 
-    let nextRefreshJti: string | undefined;
-    if (this.ssoSessionRepo && decoded.sid) {
-      const session = await this.ssoSessionRepo.findById(decoded.sid);
-      if (!session || !session.isActive()) {
-        return Result.fail('SSO session has expired or been logged out');
-      }
-
-      // Refresh token rotation + reuse detection
-      if (decoded.jti && session.refreshTokenJti && decoded.jti !== session.refreshTokenJti) {
-        session.revoke('Refresh token reuse detected');
-        await this.ssoSessionRepo.update(session);
-        return Result.fail('Refresh token has already been used; session revoked for security');
-      }
-
-      nextRefreshJti = crypto.randomUUID();
-      session.rotateRefreshToken(nextRefreshJti);
-      await this.ssoSessionRepo.update(session);
+    // Security: Require persistent session tracking (sid) for all refresh tokens to enforce rotation & reuse detection (V9)
+    if (!decoded.sid) {
+      return Result.fail('Refresh token lacks persistent session tracking (sid required for token rotation)');
     }
+
+    if (!this.ssoSessionRepo) {
+      return Result.fail('Session repository not configured for refresh token verification');
+    }
+
+    const session = await this.ssoSessionRepo.findById(decoded.sid);
+    if (!session || !session.isActive()) {
+      return Result.fail('SSO session has expired or been logged out');
+    }
+
+    // Refresh token rotation + reuse detection
+    if (decoded.jti && session.refreshTokenJti && decoded.jti !== session.refreshTokenJti) {
+      session.revoke('Refresh token reuse detected');
+      await this.ssoSessionRepo.update(session);
+      return Result.fail('Refresh token has already been used; session revoked for security');
+    }
+
+    const nextRefreshJti = crypto.randomUUID();
+    session.rotateRefreshToken(nextRefreshJti);
+    await this.ssoSessionRepo.update(session);
 
     const tokens = this.tokenService.issueTokens(user, {
       tenantId: user.tenantId,

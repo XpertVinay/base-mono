@@ -95,6 +95,7 @@ test('SqlSafetyValidator enforces read-only SELECT queries and schema allowlists
 test('ai-service integrates Communication, Search, Internal/External DB, External API, External MCP, and Custom Extensible Providers', async () => {
   const sentNotifications: any[] = [];
   const receivedWebhooks: any[] = [];
+  const listedNotificationsCalls: any[] = [];
 
   // Mock external REST API + Webhook + External MCP Server on one local HTTP server
   const externalServer = http.createServer((req, res) => {
@@ -201,7 +202,10 @@ test('ai-service integrates Communication, Search, Internal/External DB, Externa
         sentNotifications.push(record);
         return record;
       },
-      list: async () => sentNotifications
+      list: async (limit, tenantId) => {
+        listedNotificationsCalls.push({ limit, tenantId });
+        return sentNotifications;
+      }
     },
     searchGateway: {
       search: async (query, type) => [
@@ -320,7 +324,23 @@ test('ai-service integrates Communication, Search, Internal/External DB, Externa
     assert.equal(commRes.status, 200);
     assert.equal(commRes.json.data.isError, false);
     assert.equal(sentNotifications.length, 2);
+    assert.equal(sentNotifications[0].tenantId, 'tenant-1');
+    assert.equal(sentNotifications[1].tenantId, 'tenant-1');
     assert.equal(receivedWebhooks.length, 1);
+
+    // 4b. List notifications tool call (propagates tenantId)
+    const listRes = await invokeExpress(ai.app, 'POST', '/api/v1/ai/tools/call', {
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        qualifiedName: 'builtin-communication.list_notifications',
+        arguments: { limit: 10 }
+      }
+    });
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.json.data.isError, false);
+    assert.equal(listedNotificationsCalls.length, 1);
+    assert.equal(listedNotificationsCalls[0].limit, 10);
+    assert.equal(listedNotificationsCalls[0].tenantId, 'tenant-1');
 
     // 5. Federated Search tool call (internal search-service + external search endpoint)
     const searchRes = await invokeExpress(ai.app, 'POST', '/api/v1/ai/tools/call', {

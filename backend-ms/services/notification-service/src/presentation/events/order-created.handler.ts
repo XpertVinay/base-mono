@@ -38,7 +38,8 @@ export class OrderCreatedNotificationHandler implements IIntegrationEventHandler
       recipient,
       channel: 'EMAIL',
       subject: `Order #${payload.orderId?.substring(0, 8)} Created`,
-      body: `Your order totaling ${payload.currency || 'USD'} ${payload.totalAmount} has been registered.`
+      body: `Your order totaling ${payload.currency || 'USD'} ${payload.totalAmount} has been registered.`,
+      tenantId: event.tenantId || 'default'
     });
   }
 }

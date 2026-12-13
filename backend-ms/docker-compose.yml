@@ -367,11 +367,19 @@ services:
       DB_USER: postgres
       DB_PASSWORD: postgres
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      NOTIFICATION_GRPC_URL: notification-service:50054
+      SEARCH_GRPC_URL: search-service:50058
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-dev-internal-service-secret-token-32-chars}
+      MCP_ENCRYPTION_KEY: ${MCP_ENCRYPTION_KEY:-dev-mcp-encryption-secret-key-32-chars}
     depends_on:
       postgres:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+      notification-service:
+        condition: service_started
+      search-service:
+        condition: service_started
     networks:
       - microservices-net
 

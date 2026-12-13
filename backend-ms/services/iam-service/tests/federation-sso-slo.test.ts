@@ -13,6 +13,7 @@ import { IOidcProviderRepository } from '../src/domain/repositories/oidc-provide
 import { IFederatedIdentityRepository } from '../src/domain/repositories/federated-identity-repository.interface.js';
 import { IOidcAuthStateRepository } from '../src/domain/repositories/oidc-auth-state-repository.interface.js';
 import { User } from '../src/domain/entities/user.entity.js';
+import { PasswordVO } from '../src/domain/value-objects/password.vo.js';
 import { Tenant } from '../src/domain/entities/tenant.entity.js';
 import { OidcProvider } from '../src/domain/entities/oidc-provider.entity.js';
 import { FederatedIdentity } from '../src/domain/entities/federated-identity.entity.js';
@@ -311,10 +312,21 @@ test('System Default Inheritance, Tenant Onboarding, Platform Approval, Google &
   });
 
   try {
-    // 1. Platform Admin setup
-    await invokeApp(app, 'POST', '/api/v1/iam/register', {
-      body: { email: 'platform@system.io', password: 'Password123!', name: 'Platform Admin', role: 'ADMIN' }
-    });
+    // 1. Platform Admin setup (seeded in userRepo directly because public self-registration enforces USER role)
+    const adminPasswordHash = await PasswordVO.create('Password123!');
+    const platformAdminUser = User.create(
+      {
+        tenantId: 'default',
+        email: 'platform@system.io',
+        passwordHash: adminPasswordHash,
+        name: 'Platform Admin',
+        role: 'ADMIN',
+        authMethod: 'LOCAL'
+      },
+      'user-platform-admin'
+    );
+    await userRepo.save(platformAdminUser);
+
     const platLogin = await invokeApp(app, 'POST', '/api/v1/iam/login', {
       body: { email: 'platform@system.io', password: 'Password123!' }
     });

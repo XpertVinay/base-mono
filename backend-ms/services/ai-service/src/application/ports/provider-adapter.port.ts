@@ -4,6 +4,7 @@ import { DecryptedProviderCredentials, McpCallResult, McpPromptResult, McpPrompt
 export interface ProviderExecutionContext {
   tenantId: string;
   actorId?: string;
+  actorRole?: string;
   correlationId?: string;
   provider: McpProvider;
   credentials?: DecryptedProviderCredentials;

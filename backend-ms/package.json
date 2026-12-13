@@ -4,9 +4,11 @@
   "private": true,
   "description": "DDD Microservices Architecture with gRPC, RabbitMQ, and API Gateway",
   "scripts": {
-    "install:all": "for dir in services/*; do if [ -f \"$dir/package.json\" ]; then (cd \"$dir\" && npm install); fi; done",
-    "build:all": "for dir in services/*; do if [ -f \"$dir/package.json\" ]; then (cd \"$dir\" && npm run build); fi; done",
+    "install:all": "for dir in services/*; do if [ -f \"$dir/package.json\" ]; then (cd \"$dir\" && npm install) || exit 1; fi; done",
+    "build:all": "for dir in services/*; do if [ -f \"$dir/package.json\" ]; then (cd \"$dir\" && npm run build) || exit 1; fi; done",
     "test:all": "for dir in services/*; do if [ -f \"$dir/package.json\" ]; then echo \"=== Testing $dir ===\" && (cd \"$dir\" && npm test) || exit 1; fi; done",
+    "test:security": "NODE_PATH=./services/api-gateway/node_modules ./services/api-gateway/node_modules/.bin/tsx --test tests/security/master-security-verification.test.ts",
+    "test:e2e": "NODE_PATH=./services/api-gateway/node_modules ./services/api-gateway/node_modules/.bin/tsx tests/e2e/runner.ts",
     "docker:up": "docker compose up -d",
     "docker:down": "docker compose down",
     "docker:build": "docker compose build",

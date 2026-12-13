@@ -105,13 +105,28 @@ export class CompletePaymentUseCase implements UseCase<CompletePaymentInput, Tra
       return Result.fail('Forbidden: Tenant mismatch');
     }
 
-    if (input.success) {
-      txn.markSuccess(input.providerTxnId);
-    } else {
-      txn.markFailed(input.failureReason || 'Payment rejected by gateway');
+    if (txn.status !== 'PENDING') {
+      return Result.fail(`Transaction already finalized with status: ${txn.status}`);
     }
 
-    await this.repo.update(txn);
+    try {
+      if (input.success) {
+        txn.markSuccess(input.providerTxnId);
+      } else {
+        txn.markFailed(input.failureReason || 'Payment rejected by gateway');
+      }
+    } catch (err: any) {
+      return Result.fail(err.message);
+    }
+
+    if (this.repo.updateAtomic) {
+      const updated = await this.repo.updateAtomic(txn, 'PENDING');
+      if (!updated) {
+        return Result.fail('Transaction status conflict: concurrent modification');
+      }
+    } else {
+      await this.repo.update(txn);
+    }
 
     // Publish RabbitMQ asynchronous integration event with tenant context
     await rabbitmq.publish('transactions.transaction_completed', {

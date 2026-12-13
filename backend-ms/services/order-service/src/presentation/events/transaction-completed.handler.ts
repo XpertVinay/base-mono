@@ -7,6 +7,8 @@ export interface TransactionCompletedPayload {
   referenceId: string;
   status: string;
   amount: number;
+  currency?: string;
+  tenantId?: string;
 }
 
 export interface IIntegrationEventHandler<T = any> {
@@ -30,14 +32,37 @@ export class TransactionCompletedOrderHandler implements IIntegrationEventHandle
       return;
     }
 
-    logger.info(`[TransactionCompletedOrderHandler] Updating order ${payload.referenceId} to PAID`);
-    const order = await this.repo.findById(payload.referenceId);
-    if (order) {
+    const tenantId = event.tenantId || payload.tenantId;
+    const order = await this.repo.findById(payload.referenceId, tenantId);
+    if (!order) {
+      logger.warn(`[TransactionCompletedOrderHandler] Order ${payload.referenceId} not found in tenant ${tenantId}`);
+      return;
+    }
+
+    // Verify payment amount matches order total amount
+    if (payload.amount === undefined || Math.abs(payload.amount - order.totalAmount) >= 0.001) {
+      logger.error(`[TransactionCompletedOrderHandler] Payment amount mismatch for order ${order.id}. Expected ${order.totalAmount}, received ${payload.amount}`);
+      return;
+    }
+
+    // Verify payment currency matches order currency
+    if (payload.currency && payload.currency !== order.currency) {
+      logger.error(`[TransactionCompletedOrderHandler] Payment currency mismatch for order ${order.id}. Expected ${order.currency}, received ${payload.currency}`);
+      return;
+    }
+
+    // Verify order is currently PENDING
+    if (order.status !== 'PENDING') {
+      logger.warn(`[TransactionCompletedOrderHandler] Order ${order.id} is in status ${order.status}, expected PENDING`);
+      return;
+    }
+
+    try {
       order.markPaid();
       await this.repo.update(order);
       logger.info(`[TransactionCompletedOrderHandler] Order ${order.id} marked as PAID via RabbitMQ event`);
-    } else {
-      logger.warn(`[TransactionCompletedOrderHandler] Order ${payload.referenceId} not found`);
+    } catch (err: any) {
+      logger.error(`[TransactionCompletedOrderHandler] Failed to mark order ${order.id} as PAID: ${err.message}`);
     }
   }
 }

@@ -2998,12 +2998,16 @@ All controller and error-handler responses strictly conform to the unified stand
     '/metrics': {
       get: {
         tags: ['Audit Service'],
-        summary: 'Prometheus Metrics Exposition (Direct on :4011)',
-        description: 'Exposes Prometheus metrics (`audit_events_total`, `audit_errors_total`, `http_requests_total`, `remediation_actions_total`, `customer_impact_risk_score`) directly on `audit-service` port 4011.',
+        summary: 'Prometheus Metrics Exposition (Gateway :4000 & Microservices :4001-:4013)',
+        description: 'Exposes Prometheus OpenMetrics text format (`http_requests_total`, `http_request_duration_seconds`, `http_requests_in_flight`, Node.js runtime `process_*`/`nodejs_*`, API Gateway `gateway_grpc_*`, and `audit-service` domain metrics `audit_events_total`, `audit_errors_total`, `remediation_actions_total`, `customer_impact_risk_score`).',
         servers: [
           {
+            url: 'http://localhost:4000',
+            description: 'API Gateway (HTTP + gRPC Upstream Metrics)'
+          },
+          {
             url: 'http://localhost:4011',
-            description: 'Audit Service (Direct Metrics Endpoint)'
+            description: 'Audit Service (HTTP + Audit Domain Metrics)'
           }
         ],
         responses: {

@@ -43,7 +43,7 @@ export class NotificationController {
   ) {}
 
   private getTenantId(req: Request): string {
-    return req.tenant?.tenantId || req.user?.tenantId || (req.header('x-tenant-id') as string) || 'default';
+    return req.user?.tenantId || req.tenant?.tenantId || (req.header('x-tenant-id') as string) || 'default';
   }
 
   send = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -73,7 +73,11 @@ export class NotificationController {
         return;
       }
 
-      const tenantId = validated.tenantId || this.getTenantId(req);
+      // SEC-09: Ignore validated.tenantId for standard users; bind tenantId strictly to authenticated user session
+      const tenantId = (isPrivileged && validated.tenantId)
+        ? validated.tenantId
+        : (req.user?.tenantId || this.getTenantId(req));
+
       const result = await this.sendUseCase.execute({ ...validated, tenantId });
 
       ApiResponse.success(res, {

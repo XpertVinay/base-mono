@@ -1,11 +1,11 @@
 import { ISchedulerRepository } from '../../domain/repositories/scheduler-repository.interface.js';
-import { Job } from '../../domain/entities/job.entity.js';
+import { Job, JobStatus } from '../../domain/entities/job.entity.js';
 import { dbPool } from '../../shared/infrastructure/database/connection-pool.js';
 
 export class PostgresSchedulerRepository implements ISchedulerRepository {
   async findById(id: string, tenantId?: string): Promise<Job | null> {
     const query = tenantId
-      ? 'SELECT id, name, cron_expression, status, last_run_at, next_run_at, created_at, tenant_id FROM scheduler.jobs WHERE id = $1 AND (tenant_id = $2 OR tenant_id = \'default\')'
+      ? 'SELECT id, name, cron_expression, status, last_run_at, next_run_at, created_at, tenant_id FROM scheduler.jobs WHERE id = $1 AND tenant_id = $2'
       : 'SELECT id, name, cron_expression, status, last_run_at, next_run_at, created_at, tenant_id FROM scheduler.jobs WHERE id = $1';
     const params = tenantId ? [id, tenantId] : [id];
     const res = await dbPool.query(query, params);
@@ -15,7 +15,7 @@ export class PostgresSchedulerRepository implements ISchedulerRepository {
 
   async findByName(name: string, tenantId?: string): Promise<Job | null> {
     const query = tenantId
-      ? 'SELECT id, name, cron_expression, status, last_run_at, next_run_at, created_at, tenant_id FROM scheduler.jobs WHERE name = $1 AND (tenant_id = $2 OR tenant_id = \'default\')'
+      ? 'SELECT id, name, cron_expression, status, last_run_at, next_run_at, created_at, tenant_id FROM scheduler.jobs WHERE name = $1 AND tenant_id = $2'
       : 'SELECT id, name, cron_expression, status, last_run_at, next_run_at, created_at, tenant_id FROM scheduler.jobs WHERE name = $1';
     const params = tenantId ? [name, tenantId] : [name];
     const res = await dbPool.query(query, params);
@@ -25,7 +25,7 @@ export class PostgresSchedulerRepository implements ISchedulerRepository {
 
   async listAll(tenantId?: string): Promise<Job[]> {
     const query = tenantId
-      ? 'SELECT id, name, cron_expression, status, last_run_at, next_run_at, created_at, tenant_id FROM scheduler.jobs WHERE tenant_id = $1 OR tenant_id = \'default\' ORDER BY created_at DESC'
+      ? 'SELECT id, name, cron_expression, status, last_run_at, next_run_at, created_at, tenant_id FROM scheduler.jobs WHERE tenant_id = $1 ORDER BY created_at DESC'
       : 'SELECT id, name, cron_expression, status, last_run_at, next_run_at, created_at, tenant_id FROM scheduler.jobs ORDER BY created_at DESC';
     const params = tenantId ? [tenantId] : [];
     const res = await dbPool.query(query, params);
@@ -41,11 +41,12 @@ export class PostgresSchedulerRepository implements ISchedulerRepository {
   }
 
   async update(job: Job): Promise<void> {
+    const tid = job.tenantId || 'default';
     await dbPool.query(
       `UPDATE scheduler.jobs
        SET name = $2, cron_expression = $3, status = $4, last_run_at = $5, next_run_at = $6
-       WHERE id = $1`,
-      [job.id, job.name, job.cronExpression, job.status, job.lastRunAt, job.nextRunAt]
+       WHERE id = $1 AND tenant_id = $7`,
+      [job.id, job.name, job.cronExpression, job.status, job.lastRunAt, job.nextRunAt, tid]
     );
   }
 
@@ -59,17 +60,17 @@ export class PostgresSchedulerRepository implements ISchedulerRepository {
   }
 
   private mapToDomain(row: any): Job {
-    const job = Job.create(
+    return Job.reconstitute(
       {
         name: row.name,
         cronExpression: row.cron_expression,
+        status: row.status as JobStatus,
+        lastRunAt: row.last_run_at ? new Date(row.last_run_at) : undefined,
+        nextRunAt: row.next_run_at ? new Date(row.next_run_at) : undefined,
+        createdAt: row.created_at ? new Date(row.created_at) : new Date(),
         tenantId: row.tenant_id
       },
       row.id
     );
-    if (row.status === 'RUNNING') job.markRunning();
-    if (row.status === 'COMPLETED') job.markCompleted();
-    if (row.status === 'FAILED') job.markFailed();
-    return job;
   }
 }

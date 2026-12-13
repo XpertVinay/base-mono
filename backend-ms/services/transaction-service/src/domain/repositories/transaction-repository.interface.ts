@@ -1,4 +1,4 @@
-import { Transaction } from '../entities/transaction.entity.js';
+import { Transaction, TransactionStatus } from '../entities/transaction.entity.js';
 
 export interface ListTransactionsOptions {
   page?: number;
@@ -16,5 +16,6 @@ export interface ITransactionRepository {
   findAll(tenantId?: string, options?: ListTransactionsOptions): Promise<{ transactions: Transaction[]; total: number }>;
   save(transaction: Transaction): Promise<void>;
   update(transaction: Transaction): Promise<void>;
+  updateAtomic?(transaction: Transaction, expectedStatus?: TransactionStatus): Promise<boolean>;
   delete(id: string, tenantId?: string): Promise<boolean>;
 }

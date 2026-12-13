@@ -14,8 +14,10 @@ export class CryptoService {
       secret ||
       process.env.MCP_ENCRYPTION_KEY ||
       process.env.OIDC_ENCRYPTION_KEY ||
-      process.env.JWT_SECRET ||
-      'dev-mcp-encryption-secret-key-32-chars';
+      process.env.JWT_SECRET;
+    if (!rawSecret) {
+      throw new Error('Missing encryption key: MCP_ENCRYPTION_KEY, OIDC_ENCRYPTION_KEY, or secret must be configured');
+    }
     return crypto.createHash('sha256').update(rawSecret).digest();
   }
 

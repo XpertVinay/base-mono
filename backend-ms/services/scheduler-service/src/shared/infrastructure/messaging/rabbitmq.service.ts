@@ -1,5 +1,17 @@
+import crypto from 'crypto';
 import amqp from 'amqplib';
+import { z } from 'zod';
 import { logger } from '../logger.js';
+
+export const domainIntegrationEventSchema = z.object({
+  id: z.string().min(1),
+  eventName: z.string().min(1),
+  aggregateId: z.string().min(1),
+  occurredAt: z.string().optional(),
+  payload: z.record(z.any()),
+  version: z.number().optional().default(1),
+  tenantId: z.string().optional()
+});
 
 export interface DomainIntegrationEvent<T = any> {
   id: string;
@@ -114,12 +126,18 @@ export class RabbitMQService {
       }
 
       const content = Buffer.from(JSON.stringify(event));
+      const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+      const signature = crypto.createHmac('sha256', internalSecret).update(content.toString('utf8')).digest('hex');
+      const headers: Record<string, any> = {
+        'x-message-signature': signature,
+        ...(event.tenantId ? { 'x-tenant-id': event.tenantId } : {})
+      };
       this.channel.publish(this.exchange, routingKey, content, {
         persistent: true,
         contentType: 'application/json',
         messageId: event.id,
         timestamp: Date.now(),
-        headers: event.tenantId ? { 'x-tenant-id': event.tenantId } : undefined
+        headers
       });
 
       logger.info(`Published event to RabbitMQ: ${routingKey}`, {
@@ -171,7 +189,38 @@ export class RabbitMQService {
         async (msg: any) => {
           if (!msg) return;
           try {
-            const event: DomainIntegrationEvent<T> = JSON.parse(msg.content.toString());
+            // Cryptographic signature verification if provided (SEC-06)
+            const signature = msg.properties?.headers?.['x-message-signature'];
+            if (signature) {
+              const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+              const expected = crypto.createHmac('sha256', internalSecret).update(msg.content.toString()).digest('hex');
+              if (signature !== expected) {
+                logger.error(`Cryptographic signature mismatch for message on queue ${serviceQueueName}. Routing to DLQ.`);
+                this.channel?.nack(msg, false, false);
+                return;
+              }
+            }
+
+            let rawEvent: unknown;
+            try {
+              rawEvent = JSON.parse(msg.content.toString());
+            } catch (parseErr) {
+              logger.error(`Malformed JSON payload received on ${serviceQueueName}. Routing to DLQ.`, parseErr);
+              this.channel?.nack(msg, false, false);
+              return;
+            }
+
+            const parsed = domainIntegrationEventSchema.safeParse(rawEvent);
+            if (!parsed.success) {
+              logger.error(`Message schema validation failed on queue ${serviceQueueName}. Routing to DLQ.`, {
+                errors: parsed.error.errors,
+                rawEvent
+              });
+              this.channel?.nack(msg, false, false);
+              return;
+            }
+
+            const event: DomainIntegrationEvent<T> = parsed.data as DomainIntegrationEvent<T>;
             const headerTenantId = msg.properties?.headers?.['x-tenant-id'];
             if (!event.tenantId && headerTenantId) {
               event.tenantId = String(headerTenantId);

@@ -62,6 +62,13 @@ const SUITES: TierSuite[] = [
     files: [
       'tests/e2e/tier5-adversarial/adversarial-stress.test.ts'
     ]
+  },
+  {
+    tier: 'Tier 6',
+    name: 'Master Security Verification Suite (All Remediations)',
+    files: [
+      'tests/security/master-security-verification.test.ts'
+    ]
   }
 ];
 

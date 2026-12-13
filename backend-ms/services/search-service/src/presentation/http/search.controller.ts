@@ -33,7 +33,12 @@ const listDocumentsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
   limit: z.coerce.number().int().min(1).max(100).optional().default(20),
   type: z.string().trim().optional(),
-  search: z.string().trim().optional()
+  search: z.string().trim().max(100, 'Search query must not exceed 100 characters').optional()
+});
+
+const searchQuerySchema = z.object({
+  q: z.string().max(100, 'Search query must not exceed 100 characters').optional().default(''),
+  type: z.string().trim().optional()
 });
 
 export class SearchController {
@@ -47,14 +52,13 @@ export class SearchController {
   ) {}
 
   private getTenantId(req: Request): string {
-    return (req as any).tenant?.tenantId || (req.header('x-tenant-id') as string) || 'default';
+    return (req as any).user?.tenantId || (req as any).tenant?.tenantId || (req.header('x-tenant-id') as string) || 'default';
   }
 
   search = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const q = (req.query.q as string) || '';
-      const type = req.query.type as string | undefined;
-      const tenantId = this.getTenantId(req);
+      const { q, type } = searchQuerySchema.parse(req.query);
+      const tenantId = (req as any).user?.tenantId || this.getTenantId(req);
 
       const result = await this.searchQueryUseCase.execute({ query: q, type, tenantId });
       const hits = result.getValue();

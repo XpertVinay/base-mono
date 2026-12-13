@@ -5,6 +5,7 @@ import compression from 'compression';
 import { correlationIdMiddleware } from './shared/presentation/request-context.js';
 import { tenantContextMiddleware } from './shared/presentation/tenant.middleware.js';
 import { rateLimiter } from './shared/presentation/rate-limiter.middleware.js';
+import { createServiceMetrics } from './shared/presentation/metrics.middleware.js';
 import { errorHandlerMiddleware, NotFoundError } from './shared/presentation/error-handler.middleware.js';
 import { PostgresSearchRepository } from './infrastructure/persistence/postgres-search.repository.js';
 import { ISearchRepository } from './domain/repositories/search-repository.interface.js';
@@ -34,8 +35,12 @@ export function createApp(customRepo?: ISearchRepository): {
 
   app.set('trust proxy', 1);
   app.use(helmet());
-  app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
+  const corsOrigin = process.env.CORS_ORIGIN || (process.env.NODE_ENV === 'production' ? false : '*');
+  app.use(cors({ origin: corsOrigin }));
   app.use(compression());
+  const metrics = createServiceMetrics('search-service');
+  app.use(metrics.middleware());
+  app.get('/metrics', metrics.metricsHandler());
   app.use(express.json({ limit: '1mb' }));
   app.use(correlationIdMiddleware);
   app.use(tenantContextMiddleware());

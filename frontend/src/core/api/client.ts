@@ -13,6 +13,8 @@ export class ApiClient {
   private baseUrl: string;
   private defaultHeaders: HeadersInit;
   private service?: ServiceKey;
+  private csrfToken: string | null = null;
+  private csrfPromise: Promise<string | null> | null = null;
 
   constructor(
     baseUrl?: string,
@@ -48,6 +50,74 @@ export class ApiClient {
   public configure(options: ServiceBaseUrlOptions = {}): string {
     this.baseUrl = resolveServiceBaseUrl(this.service, options);
     return this.baseUrl;
+  }
+
+  public getCsrfToken(): string | null {
+    return this.csrfToken;
+  }
+
+  public setCsrfToken(token: string | null): void {
+    this.csrfToken = token;
+  }
+
+  private getCsrfFromCookie(): string | null {
+    if (typeof document === 'undefined' || !document.cookie) return null;
+    const match = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+    return match && match[1] ? decodeURIComponent(match[1]) : null;
+  }
+
+  public async fetchCsrfToken(): Promise<string> {
+    if (this.csrfToken) {
+      return this.csrfToken;
+    }
+    const cookieToken = this.getCsrfFromCookie();
+    if (cookieToken) {
+      this.csrfToken = cookieToken;
+      return cookieToken;
+    }
+    if (this.csrfPromise) {
+      const res = await this.csrfPromise;
+      return res || '';
+    }
+
+    this.csrfPromise = (async () => {
+      try {
+        let csrfUrl: string;
+        if (this.baseUrl.endsWith('/api') || this.baseUrl.endsWith('/api/v1')) {
+          csrfUrl = `${this.baseUrl}/csrf-token`;
+        } else if (this.baseUrl) {
+          csrfUrl = `${this.baseUrl}/api/csrf-token`;
+        } else {
+          csrfUrl = '/api/csrf-token';
+        }
+
+        const res = await fetch(csrfUrl, {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json'
+          }
+        });
+
+        if (res.ok) {
+          const body = await res.json().catch(() => ({}));
+          const token = body?.data?.csrfToken || body?.csrfToken;
+          if (token && typeof token === 'string') {
+            this.csrfToken = token;
+            return token;
+          }
+        }
+      } catch {
+        // network or offline
+      } finally {
+        this.csrfPromise = null;
+      }
+      return null;
+    })();
+
+    const result = await this.csrfPromise;
+    return result || '';
   }
 
   /**
@@ -109,6 +179,20 @@ export class ApiClient {
       const effectiveToken = options.token || (isProtectedUrl(url) ? getStoredAccessToken() : null);
       if (effectiveToken) {
         headers['Authorization'] = `Bearer ${effectiveToken}`;
+      }
+    }
+
+    // Attach CSRF token on state-changing requests (POST, PUT, PATCH, DELETE)
+    const isStateChanging = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
+    if (isStateChanging && !headers['X-CSRF-Token'] && !headers['x-csrf-token']) {
+      if (!endpoint.includes('/csrf-token')) {
+        let token = this.csrfToken || this.getCsrfFromCookie();
+        if (!token) {
+          token = await this.fetchCsrfToken();
+        }
+        if (token) {
+          headers['X-CSRF-Token'] = token;
+        }
       }
     }
 
@@ -180,6 +264,15 @@ export class ApiClient {
       });
 
       if (!response.ok) {
+        if (response.status === 403) {
+          const errMsg = typeof responseData === 'object' && responseData !== null
+            ? JSON.stringify(responseData).toLowerCase()
+            : String(responseData || '').toLowerCase();
+          if (errMsg.includes('csrf')) {
+            this.csrfToken = null;
+          }
+        }
+
         throw new ApiError(
           `Request failed with status ${response.status}`,
           response.status,
@@ -305,6 +398,13 @@ export class ApiClient {
         pagination: pagination || undefined,
       },
     });
+
+    // 0. CSRF Token Endpoint
+    if (cleanPath.endsWith('/csrf-token')) {
+      const mockCsrfToken = 'mock-csrf-token-1234567890abcdef.signature';
+      this.csrfToken = mockCsrfToken;
+      return { data: envelope({ csrfToken: mockCsrfToken }, 'CSRF token generated successfully') as unknown as T, status: 200 };
+    }
 
     // 1. Health Endpoint
     if (cleanPath.endsWith('/health') || cleanPath.endsWith('/health/detailed')) {

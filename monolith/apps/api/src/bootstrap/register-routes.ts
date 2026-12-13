@@ -1,5 +1,6 @@
 import { Express, Router } from 'express';
 import { ModuleRegistryResult } from './register-modules.js';
+import { csrfProtection, csrfTokenHandler } from '../shared/presentation/csrf.middleware.js';
 
 export function registerRoutes(app: Express, registry: ModuleRegistryResult): void {
   const { routers, gatewayController } = registry;
@@ -11,6 +12,13 @@ export function registerRoutes(app: Express, registry: ModuleRegistryResult): vo
 
   // Business Modules API Prefixes
   const apiRouter = Router();
+
+  // CSRF Token Delivery Endpoints
+  apiRouter.get('/csrf-token', csrfTokenHandler);
+  apiRouter.get('/iam/csrf-token', csrfTokenHandler);
+
+  // Mount Double-Submit Cookie CSRF Protection across all /api/* routes
+  apiRouter.use(csrfProtection);
 
   // Database-Configured In-Memory Cached MFA Re-verification Guard
   if (registry.mfaMiddleware) {

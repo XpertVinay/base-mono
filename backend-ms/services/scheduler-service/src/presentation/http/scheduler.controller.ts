@@ -12,9 +12,25 @@ import {
 } from '../../application/use-cases/backoffice-scheduler.use-cases.js';
 import { ApiResponse } from '../../shared/presentation/standard-response.js';
 
+const CRON_PART_REGEX = /^(\*|\d+|\d+-\d+|\*\/\d+|\d+\/\d+|\d+(,\d+)*)$/;
+const CRON_MACROS = new Set(['@yearly', '@annually', '@monthly', '@weekly', '@daily', '@hourly', '@midnight']);
+
+export function isValidCronExpression(cron: string): boolean {
+  if (!cron || typeof cron !== 'string') return false;
+  const trimmed = cron.trim();
+  if (CRON_MACROS.has(trimmed.toLowerCase())) return true;
+  const parts = trimmed.split(/\s+/);
+  if (parts.length !== 5) return false;
+  return parts.every(p => CRON_PART_REGEX.test(p));
+}
+
+const cronExpressionSchema = z.string().trim().refine(isValidCronExpression, {
+  message: 'Invalid cron expression: must follow standard 5-part cron format (e.g. "0 2 * * *") or supported macros'
+});
+
 const createJobSchema = z.object({
   name: z.string().min(1),
-  cronExpression: z.string().min(1)
+  cronExpression: cronExpressionSchema
 });
 
 const jobParamSchema = z.object({
@@ -23,7 +39,7 @@ const jobParamSchema = z.object({
 
 const updateJobSchema = z.object({
   name: z.string().min(1).optional(),
-  cronExpression: z.string().min(1).optional(),
+  cronExpression: cronExpressionSchema.optional(),
   status: z.enum(['SCHEDULED', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED']).optional()
 });
 
@@ -38,7 +54,7 @@ export class SchedulerController {
   ) {}
 
   private getTenantId(req: Request): string {
-    return (req as any).tenant?.tenantId || (req.header('x-tenant-id') as string) || 'default';
+    return (req as any).user?.tenantId || (req as any).tenant?.tenantId || (req.header('x-tenant-id') as string) || 'default';
   }
 
   list = async (req: Request, res: Response, next: NextFunction): Promise<void> => {

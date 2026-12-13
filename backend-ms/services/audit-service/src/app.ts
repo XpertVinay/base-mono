@@ -5,7 +5,9 @@ import compression from 'compression';
 import { correlationIdMiddleware } from './shared/presentation/request-context.js';
 import { tenantContextMiddleware } from './shared/presentation/tenant.middleware.js';
 import { rateLimiter } from './shared/presentation/rate-limiter.middleware.js';
+import { createServiceMetrics } from './shared/presentation/metrics.middleware.js';
 import { errorHandlerMiddleware, NotFoundError } from './shared/presentation/error-handler.middleware.js';
+import { monitoringManager } from './infrastructure/monitoring/monitoring.manager.js';
 import { PostgresAuditRepository } from './infrastructure/persistence/postgres-audit.repository.js';
 import { IAuditRepository } from './domain/repositories/audit-repository.interface.js';
 import {
@@ -29,23 +31,36 @@ export function createApp(customRepo?: IAuditRepository): {
 
   app.set('trust proxy', 1);
   app.use(helmet());
-  app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
+  const corsOrigin = process.env.CORS_ORIGIN || (process.env.NODE_ENV === 'production' ? false : '*');
+  app.use(cors({ origin: corsOrigin }));
   app.use(compression());
-  app.use(express.json({ limit: '1mb' }));
-  app.use(correlationIdMiddleware);
-  app.use(tenantContextMiddleware());
-  app.use(rateLimiter());
-
   const repo = customRepo || new PostgresAuditRepository();
   const recordUseCase = new RecordAuditLogUseCase(repo);
   const queryUseCase = new QueryAuditLogsQuery(repo);
   const getByIdQuery = new GetAuditLogByIdQuery(repo);
   const deleteLogUseCase = new DeleteAuditLogUseCase(repo);
 
-  const controller = new AuditController(recordUseCase, queryUseCase, getByIdQuery, deleteLogUseCase);
+  const metrics = createServiceMetrics('audit-service');
+  metrics.registerExtraCollector(() => monitoringManager.prometheusAdapter.getMetricsOutput());
+
+  const controller = new AuditController(
+    recordUseCase,
+    queryUseCase,
+    getByIdQuery,
+    deleteLogUseCase,
+    () => metrics.renderMetrics()
+  );
   const router = createAuditRouter(controller, recordUseCase);
 
-  // Health and Metrics endpoints
+  app.use(metrics.middleware());
+  app.get('/metrics', controller.getMetrics);
+
+  app.use(express.json({ limit: '1mb' }));
+  app.use(correlationIdMiddleware);
+  app.use(tenantContextMiddleware());
+  app.use(rateLimiter());
+
+  // Health endpoints
   const healthHandler = (_req: express.Request, res: express.Response) =>
     res.status(200).json({
       status: 'ok',
@@ -63,7 +78,6 @@ export function createApp(customRepo?: IAuditRepository): {
     ],
     healthHandler
   );
-  app.get('/metrics', controller.getMetrics);
 
   // Canonical Back-Office Routes (Feature F12)
   app.use('/api/v1/backoffice/audit', router);

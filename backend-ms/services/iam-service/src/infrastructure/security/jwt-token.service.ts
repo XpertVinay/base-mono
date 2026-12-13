@@ -207,13 +207,24 @@ export class JwtTokenService implements ITokenService {
 
   verifyRefreshToken(token: string, deviceFingerprint?: string): DecodedRefreshToken {
     const decodedAny = jwt.decode(token, { complete: true }) as any;
-    const alg = decodedAny?.header?.alg;
+    if (!decodedAny || !decodedAny.header) {
+      throw new Error('Malformed token structure');
+    }
+    const alg = decodedAny.header.alg;
 
     let decoded: any;
-    if (alg === 'RS256') {
+    if (this.algorithm === 'RS256') {
+      if (alg !== 'RS256') {
+        throw new Error(`JWT algorithm mismatch: token algorithm '${alg}' does not match pinned 'RS256'`);
+      }
       decoded = jwt.verify(token, this.rsaPublicKey, { algorithms: ['RS256'] });
-    } else {
+    } else if (this.algorithm === 'HS256') {
+      if (alg !== 'HS256') {
+        throw new Error(`JWT algorithm mismatch: token algorithm '${alg}' does not match pinned 'HS256'`);
+      }
       decoded = jwt.verify(token, this.getSecret(), { algorithms: ['HS256'] });
+    } else {
+      throw new Error(`Unsupported token algorithm configured: ${this.algorithm}`);
     }
 
     if (decoded.type !== 'refresh' || !decoded.sub) {
@@ -226,7 +237,15 @@ export class JwtTokenService implements ITokenService {
         throw new Error('Session hijacking detected: device fingerprint required');
       }
       const hashedClientFgp = crypto.createHash('sha256').update(clientFgp).digest('hex');
-      if (decoded.fgp !== clientFgp && decoded.fgp !== hashedClientFgp) {
+      const matchRaw = Boolean(
+        decoded.fgp.length === clientFgp.length &&
+        crypto.timingSafeEqual(Buffer.from(decoded.fgp, 'utf8'), Buffer.from(clientFgp, 'utf8'))
+      );
+      const matchHashed = Boolean(
+        decoded.fgp.length === hashedClientFgp.length &&
+        crypto.timingSafeEqual(Buffer.from(decoded.fgp, 'utf8'), Buffer.from(hashedClientFgp, 'utf8'))
+      );
+      if (!matchRaw && !matchHashed) {
         throw new Error('Session hijacking detected: device fingerprint mismatch');
       }
     }

@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { validateSafeUrl } from './generic-oidc.adapter.js';
 
 export interface JwkKey {
   kty: string;
@@ -32,8 +33,18 @@ export function decodeJwtParts(token: string): {
     throw new Error('Malformed JWT: expected 3 segments');
   }
   const [headerB64, payloadB64, sigB64] = parts;
-  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
-  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  let header: Record<string, any>;
+  let payload: Record<string, any>;
+  try {
+    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+  } catch (err: any) {
+    throw new Error(`Malformed JWT header: invalid JSON (${err?.message || 'parse error'})`);
+  }
+  try {
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch (err: any) {
+    throw new Error(`Malformed JWT payload: invalid JSON (${err?.message || 'parse error'})`);
+  }
   const signature = Buffer.from(sigB64, 'base64url');
   return {
     header,
@@ -49,6 +60,7 @@ export async function fetchJwks(jwksUri: string, forceRefresh = false): Promise<
     return cached.keys;
   }
 
+  validateSafeUrl(jwksUri);
   const res = await fetch(jwksUri, {
     headers: { Accept: 'application/json' },
     signal: AbortSignal.timeout(10000)

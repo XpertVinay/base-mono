@@ -70,12 +70,18 @@ export class Transaction extends Entity<TransactionProps> {
   }
 
   public markSuccess(providerTxnId?: string): void {
+    if (this.props.status !== 'PENDING') {
+      throw new Error(`Cannot transition transaction to SUCCESS from ${this.props.status}`);
+    }
     this.props.status = 'SUCCESS';
     if (providerTxnId) this.props.providerTransactionId = providerTxnId;
     this.props.updatedAt = new Date();
   }
 
   public markFailed(reason: string): void {
+    if (this.props.status !== 'PENDING') {
+      throw new Error(`Cannot transition transaction to FAILED from ${this.props.status}`);
+    }
     this.props.status = 'FAILED';
     this.props.failureReason = reason;
     this.props.updatedAt = new Date();

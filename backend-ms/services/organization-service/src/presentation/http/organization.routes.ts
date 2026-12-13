@@ -9,16 +9,16 @@ export function createOrganizationRouter(controller: OrganizationController): Ro
   router.get('/', requireAuth, requireRole(['ADMIN']), controller.list);
   router.post('/', requireAuth, requireRole(['ADMIN']), controller.create);
   router.get('/:idOrSlug', requireAuth, controller.getOne);
-  router.put('/:id', requireAuth, requireRole(['ADMIN', 'OWNER']), controller.update);
-  router.patch('/:id', requireAuth, requireRole(['ADMIN', 'OWNER']), controller.update);
+  router.put('/:id', requireAuth, controller.update);
+  router.patch('/:id', requireAuth, controller.update);
   router.patch('/:id/status', requireAuth, requireRole(['ADMIN']), controller.updateStatus);
   router.delete('/:id', requireAuth, requireRole(['ADMIN']), controller.delete);
 
-  // Member Management
-  router.post('/:id/members', requireAuth, requireRole(['ADMIN', 'OWNER']), controller.addMember);
+  // Member Management (BOLA/IDOR object-level authorization enforced by controller)
+  router.post('/:id/members', requireAuth, controller.addMember);
   router.get('/:id/members', requireAuth, controller.listMembers);
-  router.patch('/:id/members/:memberId', requireAuth, requireRole(['ADMIN', 'OWNER']), controller.updateMember);
-  router.delete('/:id/members/:memberId', requireAuth, requireRole(['ADMIN', 'OWNER']), controller.removeMember);
+  router.patch('/:id/members/:memberId', requireAuth, controller.updateMember);
+  router.delete('/:id/members/:memberId', requireAuth, controller.removeMember);
 
   return router;
 }

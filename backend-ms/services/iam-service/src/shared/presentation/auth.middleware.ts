@@ -28,13 +28,21 @@ declare global {
   }
 }
 
+function safeCompare(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
   const providedSecret = req.header('x-internal-secret');
   const mtConfig = getMultiTenancyConfig();
 
   // Accept forwarded gateway identity headers ONLY if authenticated with the shared internal secret
-  if (req.header('x-user-id') && providedSecret === internalSecret) {
+  if (req.header('x-user-id') && safeCompare(providedSecret, internalSecret)) {
     const tenantId = mtConfig.enabled
       ? ((req.header(mtConfig.tenantHeader) || mtConfig.defaultTenantId) as string)
       : mtConfig.defaultTenantId;
@@ -75,19 +83,29 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
 
   try {
     const complete = jwt.decode(token, { complete: true }) as any;
-    const alg = complete?.header?.alg;
+    if (!complete || !complete.header) {
+      throw new Error('Malformed token structure');
+    }
+    const alg = complete.header.alg;
+    const expectedAlg = process.env.JWT_ALGORITHM || (process.env.JWT_PUBLIC_KEY || process.env.IAM_JWT_PUBLIC_KEY ? 'RS256' : 'HS256');
 
     let decoded: any;
-    if (alg === 'RS256') {
+    if (expectedAlg === 'RS256') {
+      if (alg !== 'RS256') {
+        throw new Error(`Token algorithm '${alg}' does not match pinned 'RS256'`);
+      }
       const pubKey = (process.env.JWT_PUBLIC_KEY || process.env.IAM_JWT_PUBLIC_KEY)?.replace(/\\n/g, '\n');
       if (!pubKey) {
         throw new Error('RS256 public key is not configured');
       }
       decoded = jwt.verify(token, pubKey, { algorithms: ['RS256'] });
-    } else if (alg === 'HS256' || !alg) {
+    } else if (expectedAlg === 'HS256') {
+      if (alg !== 'HS256') {
+        throw new Error(`Token algorithm '${alg}' does not match pinned 'HS256'`);
+      }
       decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
     } else {
-      throw new Error(`Unsupported token algorithm: ${alg}`);
+      throw new Error(`Unsupported token algorithm: ${expectedAlg}`);
     }
 
     if (decoded.fgp) {
@@ -104,7 +122,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
       }
 
       const hashedClientFgp = crypto.createHash('sha256').update(clientFgp).digest('hex');
-      if (decoded.fgp !== clientFgp && decoded.fgp !== hashedClientFgp) {
+      if (!safeCompare(decoded.fgp, clientFgp) && !safeCompare(decoded.fgp, hashedClientFgp)) {
         res.status(401).json({
           success: false,
           error: {

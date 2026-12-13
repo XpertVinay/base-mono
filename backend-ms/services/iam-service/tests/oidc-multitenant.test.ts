@@ -13,6 +13,7 @@ import { IOidcProviderRepository } from '../src/domain/repositories/oidc-provide
 import { IFederatedIdentityRepository } from '../src/domain/repositories/federated-identity-repository.interface.js';
 import { IOidcAuthStateRepository } from '../src/domain/repositories/oidc-auth-state-repository.interface.js';
 import { User } from '../src/domain/entities/user.entity.js';
+import { PasswordVO } from '../src/domain/value-objects/password.vo.js';
 import { Tenant } from '../src/domain/entities/tenant.entity.js';
 import { OidcProvider } from '../src/domain/entities/oidc-provider.entity.js';
 import { FederatedIdentity } from '../src/domain/entities/federated-identity.entity.js';
@@ -274,16 +275,20 @@ test('Full OIDC Authorization Code + PKCE + JWKS RS256 + Multi-Tenant Flow', asy
   });
 
   try {
-    // 1. Register & login ADMIN in default tenant
-    const regAdmin = await invokeApp(app, 'POST', '/api/v1/iam/register', {
-      body: {
+    // 1. Setup & login ADMIN in default tenant (seeded directly to enforce USER-only public registration)
+    const adminPasswordHash = await PasswordVO.create('Password123!');
+    const rootAdminUser = User.create(
+      {
+        tenantId: 'default',
         email: 'root-admin@example.com',
-        password: 'Password123!',
+        passwordHash: adminPasswordHash,
         name: 'Root Admin',
-        role: 'ADMIN'
-      }
-    });
-    assert.equal(regAdmin.status, 201);
+        role: 'ADMIN',
+        authMethod: 'LOCAL'
+      },
+      'user-root-admin'
+    );
+    await userRepo.save(rootAdminUser);
 
     const loginAdmin = await invokeApp(app, 'POST', '/api/v1/iam/login', {
       body: {

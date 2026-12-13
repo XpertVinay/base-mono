@@ -12,7 +12,7 @@ groups:
           description: "A critical security or data integrity failure was logged. Immediate remediation required."
 
       - alert: HighTransactionFailureSpike
-        expr: rate(audit_events_total{action=~".*FAIL.*|.*ERROR.*"}[2m]) > 0.2
+        expr: rate(audit_events_total{action=~"(?i).*fail.*|.*error.*"}[2m]) > 0.2
         for: 1m
         labels:
           severity: critical
@@ -22,7 +22,7 @@ groups:
           description: "Transaction failure velocity is exceeding SLA safety thresholds. Risk of customer churn."
 
       - alert: AuditErrorRateElevated
-        expr: rate(audit_events_total{severity="ERROR"}[5m]) / rate(audit_events_total[5m]) > 0.05
+        expr: sum(rate(audit_events_total{severity=~"ERROR|CRITICAL"}[5m])) / clamp_min(sum(rate(audit_events_total[5m])), 1e-9) > 0.05
         for: 2m
         labels:
           severity: warning
@@ -32,11 +32,43 @@ groups:
           description: "Error percentage over total events is higher than 5% for the last 5 minutes."
 
       - alert: ServiceLatencyBreach
-        expr: http_request_duration_seconds{quantile="0.99"} > 1.5
+        expr: histogram_quantile(0.99, sum by (le, service) (rate(http_request_duration_seconds_bucket{route!="/metrics"}[1m]))) > 1.5
         for: 1m
         labels:
           severity: warning
           category: customer_experience
         annotations:
-          summary: "API Latency P99 > 1500ms"
-          description: "Customers experiencing slow response times across backend microservices."
+          summary: "API Latency P99 > 1500ms on {{ $labels.service }}"
+          description: "Customers experiencing slow response times on {{ $labels.service }}."
+
+  - name: microservices_mesh_health_alerts
+    rules:
+      - alert: MicroserviceTargetDown
+        expr: up{job!="prometheus"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          category: availability
+        annotations:
+          summary: "Microservice target {{ $labels.service }} is DOWN"
+          description: "Prometheus failed to scrape {{ $labels.service }} ({{ $labels.instance }}) for more than 1 minute."
+
+      - alert: HighHttp5xxErrorRate
+        expr: sum by (service) (rate(http_requests_total{status_code=~"5..",route!="/metrics"}[2m])) / clamp_min(sum by (service) (rate(http_requests_total{route!="/metrics"}[2m])), 1e-9) > 0.05
+        for: 1m
+        labels:
+          severity: critical
+          category: reliability
+        annotations:
+          summary: "High HTTP 5xx error rate (>5%) on {{ $labels.service }}"
+          description: "Service {{ $labels.service }} is returning elevated 5xx responses over the last 2 minutes."
+
+      - alert: GatewayCircuitBreakerOpen
+        expr: gateway_grpc_circuit_breaker_state == 2
+        for: 30s
+        labels:
+          severity: critical
+          category: resilience
+        annotations:
+          summary: "API Gateway circuit breaker OPEN for {{ $labels.target_service }}"
+          description: "Repeated downstream gRPC failures tripped the API Gateway circuit breaker for {{ $labels.target_service }}."

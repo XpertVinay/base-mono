@@ -159,6 +159,8 @@ test('Backoffice Audit CRUD: Record audit log (POST /logs)', async () => {
   const repo = new InMemoryAuditRepo();
   const { app } = createApp(repo);
 
+  const adminToken = createToken({ sub: 'user-99', email: 'admin@enterprise.com', role: 'ADMIN', tenantId: 'tenant-1' });
+
   const postRes = await makeHttpRequest(
     app,
     'POST',
@@ -171,6 +173,9 @@ test('Backoffice Audit CRUD: Record audit log (POST /logs)', async () => {
       severity: 'INFO',
       tenantId: 'tenant-1',
       details: { ip: '10.0.0.1' }
+    },
+    {
+      Authorization: `Bearer ${adminToken}`
     }
   );
 
@@ -237,7 +242,7 @@ test('Backoffice Audit CRUD: Get audit log by ID (SUPPORT and ADMIN)', async () 
   assert.strictEqual(getRes.body.data.action, 'PAYMENT_CHARGED');
 });
 
-test('Backoffice Audit CRUD: Retention purge/delete log by ID (ADMIN only)', async () => {
+test('Backoffice Audit Immutability: Retention purge/delete log by ID is prohibited (append-only enforcement)', async () => {
   const repo = new InMemoryAuditRepo();
   const { app } = createApp(repo);
 
@@ -261,16 +266,17 @@ test('Backoffice Audit CRUD: Retention purge/delete log by ID (ADMIN only)', asy
   });
   assert.strictEqual(forbiddenPurge.status, 403);
 
-  // 2. ADMIN role successfully purges
+  // 2. ADMIN role attempt to delete is rejected with 405 Method Not Allowed (Audit immutability SEC-04)
   const deleteRes = await makeHttpRequest(app, 'DELETE', '/api/v1/audit/logs/log-purge-1', undefined, {
     Authorization: `Bearer ${adminToken}`
   });
 
-  assert.strictEqual(deleteRes.status, 200);
-  assert.strictEqual(deleteRes.body.status, true);
+  assert.strictEqual(deleteRes.status, 405);
+  assert.strictEqual(deleteRes.body.status, false);
 
+  // Verify log remains intact in repository (append-only)
   const check = await repo.findById('log-purge-1');
-  assert.strictEqual(check, null);
+  assert.ok(check !== null);
 });
 
 test('Backoffice Audit CRUD: Path aliases (/backoffice/logs)', async () => {

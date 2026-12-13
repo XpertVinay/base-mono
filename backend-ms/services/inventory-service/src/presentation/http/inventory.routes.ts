@@ -1,13 +1,13 @@
 import { Router } from 'express';
 import { InventoryController } from './inventory.controller.js';
-import { requireAuth, requireRole } from '../../shared/presentation/auth.middleware.js';
+import { requireAuth, requireRole, requireInternalOrRole } from '../../shared/presentation/auth.middleware.js';
 
 export function createInventoryRouter(controller: InventoryController): Router {
   const router = Router();
 
-  // Stock operations
-  router.post('/reserve', requireAuth, controller.reserve);
-  router.post('/release', requireAuth, controller.release);
+  // Stock operations (Restricted to internal services or ADMIN/SUPER_ADMIN)
+  router.post('/reserve', requireAuth, requireInternalOrRole(['ADMIN', 'SUPER_ADMIN']), controller.reserve);
+  router.post('/release', requireAuth, requireInternalOrRole(['ADMIN', 'SUPER_ADMIN']), controller.release);
   router.post('/stock', requireAuth, requireRole(['ADMIN']), controller.addStock);
 
   // Backoffice item CRUD

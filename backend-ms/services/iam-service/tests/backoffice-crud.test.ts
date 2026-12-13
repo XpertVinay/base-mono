@@ -147,6 +147,20 @@ function makeHttpRequest(
 }
 
 function generateToken(payload: { id: string; email: string; role: string; tenantId: string }): string {
+  const privKey = process.env.JWT_PRIVATE_KEY;
+  if (privKey) {
+    return jwt.sign(
+      {
+        sub: payload.id,
+        email: payload.email,
+        role: payload.role,
+        tenantId: payload.tenantId,
+        tid: payload.tenantId
+      },
+      privKey,
+      { algorithm: 'RS256', expiresIn: '1h' }
+    );
+  }
   const secret = process.env.JWT_SECRET || 'dev-jwt-super-secret-key-for-iam-service-32-chars';
   return jwt.sign(
     {

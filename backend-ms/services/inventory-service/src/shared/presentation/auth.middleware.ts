@@ -171,3 +171,31 @@ export function requireRole(allowedRoles: string[]) {
     next();
   };
 }
+
+export function requireInternalOrRole(allowedRoles: string[]) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+    const providedSecret = req.header('x-internal-secret');
+
+    if (providedSecret && providedSecret === internalSecret) {
+      return next();
+    }
+
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Authentication required' }
+      });
+      return;
+    }
+
+    if (allowedRoles.includes(req.user.role)) {
+      return next();
+    }
+
+    res.status(403).json({
+      success: false,
+      error: { code: 'FORBIDDEN', message: 'Insufficient permissions: requires internal secret or administrative role' }
+    });
+  };
+}

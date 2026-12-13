@@ -90,6 +90,7 @@ export class ListAvailableToolsQuery
 export interface CallMcpToolCommand {
   tenantId: string;
   actorId?: string;
+  actorRole?: string;
   correlationId?: string;
   providerSlug?: string;
   toolName?: string;
@@ -137,6 +138,7 @@ export class CallMcpToolUseCase implements UseCase<CallMcpToolCommand, McpToolCa
     const ctx: ProviderExecutionContext = {
       tenantId: cmd.tenantId,
       actorId: cmd.actorId,
+      actorRole: cmd.actorRole,
       correlationId: cmd.correlationId,
       provider,
       credentials: decryptCredentials(provider.credentialsEncrypted)
@@ -271,7 +273,13 @@ export interface OrchestrateStepResult {
 }
 
 function getByPath(obj: any, pathStr: string): any {
-  return pathStr.split('.').reduce((acc, part) => (acc !== undefined && acc !== null ? acc[part] : undefined), obj);
+  const parts = pathStr.split('.');
+  for (const part of parts) {
+    if (part === '__proto__' || part === 'constructor' || part === 'prototype') {
+      return undefined;
+    }
+  }
+  return parts.reduce((acc, part) => (acc !== undefined && acc !== null ? acc[part] : undefined), obj);
 }
 
 function resolveTemplateValue(val: any, stepResults: Record<string, any>): any {

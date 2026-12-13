@@ -29,7 +29,7 @@ export class PostgresAuditRepository implements IAuditRepository {
     const tid = tenantId || 'default';
     const res = await dbPool.query(
       `SELECT id, tenant_id, actor_id, actor_email, action, resource, resource_id, severity, details, ip_address, correlation_id, created_at
-       FROM audit.audit_logs WHERE id = $1 AND (tenant_id = $2 OR tenant_id = 'default')`,
+       FROM audit.audit_logs WHERE id = $1 AND tenant_id = $2`,
       [id, tid]
     );
     if (res.rows.length === 0) return null;
@@ -40,9 +40,9 @@ export class PostgresAuditRepository implements IAuditRepository {
     const conditions: string[] = [];
     const params: any[] = [];
 
-    if (filter.tenantId && filter.tenantId !== 'default') {
+    if (filter.tenantId) {
       params.push(filter.tenantId);
-      conditions.push(`(tenant_id = $${params.length} OR tenant_id = 'default')`);
+      conditions.push(`tenant_id = $${params.length}`);
     }
 
     if (filter.actorId) {

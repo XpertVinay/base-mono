@@ -35,7 +35,8 @@ export class UserRegisteredNotificationHandler implements IIntegrationEventHandl
       recipient: payload.email,
       channel: 'EMAIL',
       subject: `Welcome to the Microservices Platform, ${payload.name || 'User'}!`,
-      body: 'Your account has been created successfully. Welcome aboard!'
+      body: 'Your account has been created successfully. Welcome aboard!',
+      tenantId: event.tenantId || 'default'
     });
   }
 }

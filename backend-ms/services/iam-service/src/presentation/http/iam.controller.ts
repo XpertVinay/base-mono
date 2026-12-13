@@ -44,8 +44,9 @@ export class IamController {
   register = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const validated = registerSchema.parse(req.body);
-      const canAssignRole = req.user?.role === 'ADMIN' || process.env.NODE_ENV !== 'production';
-      const role = canAssignRole && validated.role ? validated.role : 'USER';
+      // Security: Public self-registration always defaults to USER role (V2)
+      // Administrative roles must be provisioned via authenticated backoffice endpoints
+      const role = 'USER';
 
       const tenantId = validated.tenantId || (validated.tenantSlug ? undefined : req.tenant?.tenantId);
       const tenantSlug = validated.tenantSlug || (validated.tenantId ? undefined : req.tenant?.tenantSlug);

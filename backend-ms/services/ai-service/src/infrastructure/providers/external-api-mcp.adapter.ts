@@ -1,4 +1,5 @@
 import net from 'node:net';
+import dns from 'node:dns/promises';
 import {
   ExternalHttpRequest,
   ExternalHttpResponse,
@@ -9,25 +10,55 @@ import { IMcpProviderAdapter, ProviderExecutionContext } from '../../application
 import { McpProvider } from '../../domain/entities/mcp-provider.entity.js';
 import { McpAuthType } from '../../shared/contracts/index.js';
 
-function isPrivateOrLoopbackIp(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  if (lower === 'localhost' || lower === '::1' || lower.endsWith('.local')) {
+export function isPrivateOrLoopbackIp(hostname: string): boolean {
+  const lower = hostname.toLowerCase().trim();
+  if (lower === 'localhost' || lower === '::1' || lower.endsWith('.local') || lower.endsWith('.internal')) {
     return true;
   }
-  const ipVersion = net.isIP(hostname);
+  const ipVersion = net.isIP(lower);
   if (ipVersion === 4) {
-    const parts = hostname.split('.').map(Number);
-    if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
+    const parts = lower.split('.').map(Number);
+    if (parts.length !== 4 || parts.some(p => isNaN(p) || p < 0 || p > 255)) return true;
+    if (parts[0] === 0 || parts[0] === 10 || parts[0] === 127) return true;
     if (parts[0] === 169 && parts[1] === 254) return true;
     if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
     if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
   }
   if (ipVersion === 6) {
-    if (lower === '::1' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80')) {
+    if (
+      lower === '::1' ||
+      lower === '::' ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') ||
+      lower.startsWith('fe80')
+    ) {
       return true;
     }
   }
   return false;
+}
+
+export async function validateHostNotPrivateOrLoopback(hostname: string): Promise<void> {
+  const blockPrivate = process.env.MCP_BLOCK_PRIVATE_IPS !== 'false';
+  if (!blockPrivate) return;
+
+  if (isPrivateOrLoopbackIp(hostname)) {
+    throw new Error(`Blocked request to private/loopback host '${hostname}'`);
+  }
+
+  try {
+    const addresses = await dns.lookup(hostname, { all: true });
+    for (const record of addresses) {
+      if (isPrivateOrLoopbackIp(record.address)) {
+        throw new Error(`Blocked request to private/loopback IP '${record.address}' for host '${hostname}'`);
+      }
+    }
+  } catch (err: any) {
+    if (err.message?.includes('Blocked request to private/loopback')) {
+      throw err;
+    }
+  }
 }
 
 export class ExternalApiClient implements IExternalApiPort {
@@ -37,9 +68,7 @@ export class ExternalApiClient implements IExternalApiPort {
       throw new Error(`Unsupported protocol '${parsedUrl.protocol}'. Only http/https are allowed.`);
     }
 
-    if (process.env.MCP_BLOCK_PRIVATE_IPS === 'true' && isPrivateOrLoopbackIp(parsedUrl.hostname)) {
-      throw new Error(`Blocked request to private/loopback host '${parsedUrl.hostname}'`);
-    }
+    await validateHostNotPrivateOrLoopback(parsedUrl.hostname);
 
     if (req.query) {
       for (const [k, v] of Object.entries(req.query)) {

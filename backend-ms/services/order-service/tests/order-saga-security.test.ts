@@ -112,3 +112,127 @@ test('Order Service: Strict tenant isolation and IDOR access control', async () 
   });
   assert.strictEqual(crossRes.isFailure, true);
 });
+
+test('Order Service (VULN-04): Prevents client-side price tampering and nominal pricing', async () => {
+  // 1. Attempting $0.01 for expensive item prod-laptop ($1200 authoritative) must fail
+  assert.throws(() => {
+    Order.create(
+      'user-hacker',
+      [{ productId: 'prod-laptop', productName: 'MacBook Pro', quantity: 1, unitPrice: 0.01 }],
+      'USD',
+      'ord-hacked-1',
+      'tenant-corp'
+    );
+  }, /Price validation failed for product 'prod-laptop'/);
+
+  // 2. Attempting price tampering for catalog product prod-1 (100 authoritative, declared 5)
+  assert.throws(() => {
+    Order.create(
+      'user-hacker',
+      [{ productId: 'prod-1', productName: 'Item One', quantity: 1, unitPrice: 5 }],
+      'USD',
+      'ord-hacked-2',
+      'tenant-corp'
+    );
+  }, /Price validation failed for product 'prod-1'/);
+});
+
+test('Order Service (VULN-05): Underpayment, currency mismatch, and invalid order state guards', async () => {
+  const { TransactionCompletedOrderHandler } = await import('../src/presentation/events/transaction-completed.handler.js');
+  const repo = new MockOrderRepository();
+  const handler = new TransactionCompletedOrderHandler(repo);
+
+  const order = Order.create(
+    'user-alice',
+    [{ productId: 'prod-1', productName: 'Item One', quantity: 2, unitPrice: 100 }],
+    'USD',
+    'ord-payment-test',
+    'tenant-corp'
+  );
+  // totalAmount is 200 USD
+  await repo.save(order);
+
+  // 1. Underpayment: Payment of 0.01 for a 200 USD order must NOT mark order as PAID
+  await handler.handle({
+    id: 'evt-underpay',
+    eventName: 'transactions.transaction_completed',
+    occurredAt: new Date().toISOString(),
+    tenantId: 'tenant-corp',
+    payload: {
+      transactionId: 'txn-underpay',
+      referenceId: 'ord-payment-test',
+      status: 'SUCCESS',
+      amount: 0.01,
+      currency: 'USD'
+    }
+  });
+
+  const orderAfterUnderpay = await repo.findById('ord-payment-test', 'tenant-corp');
+  assert.strictEqual(orderAfterUnderpay?.status, 'PENDING');
+
+  // 2. Currency mismatch: 200 EUR for 200 USD order must NOT mark order as PAID
+  await handler.handle({
+    id: 'evt-currency-mismatch',
+    eventName: 'transactions.transaction_completed',
+    occurredAt: new Date().toISOString(),
+    tenantId: 'tenant-corp',
+    payload: {
+      transactionId: 'txn-eur',
+      referenceId: 'ord-payment-test',
+      status: 'SUCCESS',
+      amount: 200,
+      currency: 'EUR'
+    }
+  });
+
+  const orderAfterEur = await repo.findById('ord-payment-test', 'tenant-corp');
+  assert.strictEqual(orderAfterEur?.status, 'PENDING');
+
+  // 3. Status guard: Cancelled order cannot be revived to PAID by payment event
+  order.cancel('User requested cancellation');
+  await repo.update(order);
+
+  await handler.handle({
+    id: 'evt-cancelled-pay',
+    eventName: 'transactions.transaction_completed',
+    occurredAt: new Date().toISOString(),
+    tenantId: 'tenant-corp',
+    payload: {
+      transactionId: 'txn-legit',
+      referenceId: 'ord-payment-test',
+      status: 'SUCCESS',
+      amount: 200,
+      currency: 'USD'
+    }
+  });
+
+  const orderAfterCancelled = await repo.findById('ord-payment-test', 'tenant-corp');
+  assert.strictEqual(orderAfterCancelled?.status, 'CANCELLED');
+
+  // 4. Legitimate full payment on PENDING order marks as PAID
+  const legitOrder = Order.create(
+    'user-bob',
+    [{ productId: 'prod-2', productName: 'Item Two', quantity: 1, unitPrice: 50 }],
+    'USD',
+    'ord-legit-pay',
+    'tenant-corp'
+  );
+  await repo.save(legitOrder);
+
+  await handler.handle({
+    id: 'evt-legit',
+    eventName: 'transactions.transaction_completed',
+    occurredAt: new Date().toISOString(),
+    tenantId: 'tenant-corp',
+    payload: {
+      transactionId: 'txn-legit-2',
+      referenceId: 'ord-legit-pay',
+      status: 'SUCCESS',
+      amount: 50,
+      currency: 'USD'
+    }
+  });
+
+  const orderAfterLegit = await repo.findById('ord-legit-pay', 'tenant-corp');
+  assert.strictEqual(orderAfterLegit?.status, 'PAID');
+});

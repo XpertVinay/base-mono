@@ -278,6 +278,7 @@ export class AiController {
       const result = await this.callTool.execute({
         tenantId: this.getTenantId(req),
         actorId: req.user?.id,
+        actorRole: req.user?.role,
         correlationId: req.context?.correlationId,
         providerSlug: body.providerSlug,
         toolName: body.toolName,
@@ -301,6 +302,7 @@ export class AiController {
       const result = await this.callTool.execute({
         tenantId: this.getTenantId(req),
         actorId: req.user?.id,
+        actorRole: req.user?.role,
         correlationId: req.context?.correlationId,
         providerSlug: String(req.params.idOrSlug),
         toolName: String(req.params.toolName),

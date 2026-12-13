@@ -5,8 +5,8 @@ import { requireAuth, requireRole } from '../../shared/presentation/auth.middlew
 export function createSearchRouter(controller: SearchController): Router {
   const router = Router();
 
-  // Public search query
-  router.get('/', controller.search);
+  // Authenticated search query (SEC-01)
+  router.get('/', requireAuth, controller.search);
 
   // Backoffice search document CRUD
   router.get('/documents', requireAuth, requireRole(['ADMIN', 'SUPPORT']), controller.listDocuments);

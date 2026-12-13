@@ -7,13 +7,13 @@ rule_files:
   - "alert_rules.yml"
 
 scrape_configs:
-  - job_name: "audit-service"
+  - job_name: "prometheus"
     metrics_path: "/metrics"
     static_configs:
-      - targets: ["audit-service:4011"]
+      - targets: ["localhost:9090"]
         labels:
-          service: "audit-service"
-          tier: "backend"
+          service: "prometheus"
+          tier: "observability"
 
   - job_name: "api-gateway"
     metrics_path: "/metrics"
@@ -31,6 +31,38 @@ scrape_configs:
           service: "iam-service"
           tier: "auth"
 
+  - job_name: "asset-service"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["asset-service:4002"]
+        labels:
+          service: "asset-service"
+          tier: "storage"
+
+  - job_name: "config-service"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["config-service:4003"]
+        labels:
+          service: "config-service"
+          tier: "platform"
+
+  - job_name: "notification-service"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["notification-service:4004"]
+        labels:
+          service: "notification-service"
+          tier: "messaging"
+
+  - job_name: "scheduler-service"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["scheduler-service:4005"]
+        labels:
+          service: "scheduler-service"
+          tier: "platform"
+
   - job_name: "order-service"
     metrics_path: "/metrics"
     static_configs:
@@ -46,3 +78,51 @@ scrape_configs:
         labels:
           service: "transaction-service"
           tier: "payments"
+
+  - job_name: "search-service"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["search-service:4008"]
+        labels:
+          service: "search-service"
+          tier: "search"
+
+  - job_name: "inventory-service"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["inventory-service:4009"]
+        labels:
+          service: "inventory-service"
+          tier: "commerce"
+
+  - job_name: "ai-service"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["ai-service:4010"]
+        labels:
+          service: "ai-service"
+          tier: "ai"
+
+  - job_name: "audit-service"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["audit-service:4011"]
+        labels:
+          service: "audit-service"
+          tier: "backend"
+
+  - job_name: "organization-service"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["organization-service:4012"]
+        labels:
+          service: "organization-service"
+          tier: "tenancy"
+
+  - job_name: "rbac-service"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["rbac-service:4013"]
+        labels:
+          service: "rbac-service"
+          tier: "auth"

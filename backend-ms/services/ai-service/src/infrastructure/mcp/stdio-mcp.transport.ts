@@ -49,9 +49,51 @@ export class StdioMcpTransport implements IMcpTransport {
     }
   }
 
+  private assertArgumentsSafe(): void {
+    const args = this.options.args || [];
+    const DANGEROUS_FLAGS = new Set([
+      '-e',
+      '--eval',
+      '-c',
+      '--input-type',
+      '-r',
+      '--require',
+      '-i',
+      '--interactive',
+      '--import',
+      '-p',
+      '--print'
+    ]);
+
+    const DANGEROUS_CHARS = /[;&|><`$\n\r]/;
+
+    for (const arg of args) {
+      if (typeof arg !== 'string') {
+        throw new Error('Invalid argument type: each argument must be a string');
+      }
+
+      const trimmed = arg.trim();
+
+      if (DANGEROUS_FLAGS.has(trimmed.toLowerCase())) {
+        throw new Error(`Dangerous argument flag '${trimmed}' is forbidden in STDIO MCP transport`);
+      }
+
+      for (const flag of DANGEROUS_FLAGS) {
+        if (trimmed.toLowerCase().startsWith(flag + '=') || trimmed.toLowerCase().startsWith(flag + ':')) {
+          throw new Error(`Dangerous argument flag '${flag}' is forbidden in STDIO MCP transport`);
+        }
+      }
+
+      if (DANGEROUS_CHARS.test(arg)) {
+        throw new Error(`Argument contains forbidden shell operators or control characters: '${arg}'`);
+      }
+    }
+  }
+
   async connect(): Promise<void> {
     if (this.child && !this.child.killed) return;
     this.assertCommandAllowed();
+    this.assertArgumentsSafe();
 
     const child = spawn(this.options.command, this.options.args || [], {
       cwd: this.options.cwd || process.cwd(),

@@ -6,7 +6,7 @@ export class PostgresSearchRepository implements ISearchRepository {
   async findById(id: string, tenantId?: string): Promise<SearchDocument | null> {
     const tid = tenantId || 'default';
     const res = await dbPool.query(
-      'SELECT id, tenant_id, document_type, title, description, metadata, created_at FROM search.search_index WHERE id = $1 AND (tenant_id = $2 OR tenant_id = \'default\')',
+      'SELECT id, tenant_id, document_type, title, description, metadata, created_at FROM search.search_index WHERE id = $1 AND tenant_id = $2',
       [id, tid]
     );
     if (res.rows.length === 0) return null;
@@ -37,10 +37,11 @@ export class PostgresSearchRepository implements ISearchRepository {
 
   async search(query: string, type?: string, tenantId?: string): Promise<SearchDocument[]> {
     const tid = tenantId || 'default';
-    const params: any[] = [`%${query}%`, tid];
+    const escapedQuery = query.replace(/[%_\\]/g, '\\$&');
+    const params: any[] = [`%${escapedQuery}%`, tid];
     let sql = `SELECT id, tenant_id, document_type, title, description, metadata, created_at 
                FROM search.search_index 
-               WHERE (title ILIKE $1 OR description ILIKE $1) AND (tenant_id = $2 OR tenant_id = 'default')`;
+               WHERE (title ILIKE $1 OR description ILIKE $1) AND tenant_id = $2`;
 
     if (type) {
       params.push(type.toUpperCase());
@@ -72,7 +73,7 @@ export class PostgresSearchRepository implements ISearchRepository {
 
     if (options.tenantId) {
       params.push(options.tenantId);
-      conditions.push(`(tenant_id = $${params.length} OR tenant_id = 'default')`);
+      conditions.push(`tenant_id = $${params.length}`);
     }
 
     if (options.type) {
@@ -81,7 +82,8 @@ export class PostgresSearchRepository implements ISearchRepository {
     }
 
     if (options.search) {
-      params.push(`%${options.search}%`);
+      const escaped = options.search.replace(/[%_\\]/g, '\\$&');
+      params.push(`%${escaped}%`);
       conditions.push(`(title ILIKE $${params.length} OR description ILIKE $${params.length} OR id ILIKE $${params.length})`);
     }
 

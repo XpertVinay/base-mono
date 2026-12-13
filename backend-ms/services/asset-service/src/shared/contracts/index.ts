@@ -169,6 +169,7 @@ export interface AuthTokensDto {
 
 export interface OrderDto {
   id: string;
+  tenantId?: string;
   userId: string;
   status: string;
   items: Array<{
@@ -187,6 +188,7 @@ export interface OrderDto {
 
 export interface TransactionDto {
   id: string;
+  tenantId?: string;
   referenceId: string;
   userId: string;
   type: string;
@@ -255,6 +257,7 @@ export interface SearchResultItemDto {
 
 export interface InventoryItemDto {
   productId: string;
+  tenantId?: string;
   sku: string;
   availableQuantity: number;
   reservedQuantity: number;

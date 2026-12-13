@@ -14,6 +14,7 @@ import {
   DeleteTenantUseCase
 } from '../../application/commands/backoffice-user.use-cases.js';
 import { ApiResponse } from '../../shared/presentation/standard-response.js';
+import { getMultiTenancyConfig } from '../../shared/presentation/tenant.middleware.js';
 
 // Query schemas
 const listUsersQuerySchema = z.object({
@@ -450,8 +451,22 @@ export class BackOfficeController {
     }
   };
 
+  private isPlatformAdmin(req: Request): boolean {
+    const defaultTenantId = getMultiTenancyConfig().defaultTenantId;
+    return req.user?.role === 'ADMIN' && (!req.user.tenantId || req.user.tenantId === defaultTenantId);
+  }
+
   deleteTenant = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
+      if (!this.isPlatformAdmin(req)) {
+        ApiResponse.error(res, {
+          req,
+          statusCode: 403,
+          message: 'Only platform administrators can delete tenants',
+          errors: [{ code: 'FORBIDDEN', message: 'Platform administrator role required' }]
+        });
+        return;
+      }
       const idOrSlug = req.params.idOrSlug as string;
       const result = await this.deleteTenantUseCase.execute({ idOrSlug });
 

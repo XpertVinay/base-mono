@@ -14,6 +14,7 @@ import {
   DeleteOrderUseCase
 } from '../../application/commands/backoffice-order.use-cases.js';
 import { ApiResponse } from '../../shared/presentation/standard-response.js';
+import { validateProductPrice } from '../../domain/entities/order.entity.js';
 
 const createOrderSchema = z.object({
   items: z.array(
@@ -81,7 +82,21 @@ export class OrderController {
       }
 
       const validated = createOrderSchema.parse(req.body);
-      const tenantId = validated.tenantId || this.getTenantId(req);
+      const tenantId = (req.user?.role === 'ADMIN' && validated.tenantId) ? validated.tenantId : this.getTenantId(req);
+
+      for (const item of validated.items) {
+        const check = validateProductPrice(item.productId, item.unitPrice);
+        if (!check.valid) {
+          ApiResponse.error(res, {
+            req,
+            statusCode: 400,
+            message: `Price validation failed for product '${item.productId}'`,
+            errors: [{ code: 'PRICE_TAMPERING_DETECTED', message: `Unit price for ${item.productId} failed authoritative validation` }]
+          });
+          return;
+        }
+      }
+
       const result = await this.createUseCase.execute({ ...validated, userId, tenantId });
 
       if (result.isFailure) {

@@ -14,7 +14,15 @@ export const securityConfig = {
     origin: env.CORS_ORIGIN,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-Correlation-Id']
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-Request-Id',
+      'X-Correlation-Id',
+      'X-CSRF-Token',
+      'X-Device-Fingerprint',
+      'X-Tenant-ID'
+    ]
   },
   rateLimit: {
     windowMs: env.RATE_LIMIT_WINDOW_MS,

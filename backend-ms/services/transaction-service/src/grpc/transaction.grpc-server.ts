@@ -134,7 +134,7 @@ export function startTransactionGrpcServer(
       const requestId = `grpc-txn-${Date.now()}`;
       try {
         const userId = call.metadata?.get('x-user-id')?.[0]?.toString() || '';
-        const role = call.metadata?.get('x-user-role')?.[0]?.toString() || 'ADMIN';
+        const role = call.metadata?.get('x-user-role')?.[0]?.toString() || 'USER';
         const tenantId = call.metadata?.get('x-tenant-id')?.[0]?.toString() || 'default';
         const result = await useCases.getByIdQuery.execute({ id: call.request.id, userId, role, tenantId });
         if (result.isFailure) {

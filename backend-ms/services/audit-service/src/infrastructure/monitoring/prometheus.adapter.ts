@@ -34,13 +34,6 @@ export class PrometheusMonitoringAdapter implements IMonitoringAdapter {
       values: new Map()
     });
 
-    this.metrics.set('http_requests_total', {
-      name: 'http_requests_total',
-      help: 'Total HTTP requests handled by audit service',
-      type: 'counter',
-      values: new Map()
-    });
-
     this.metrics.set('remediation_actions_total', {
       name: 'remediation_actions_total',
       help: 'Total quick remediation actions triggered by operators',
@@ -203,6 +196,9 @@ export class PrometheusMonitoringAdapter implements IMonitoringAdapter {
   }
 
   getMetricsOutput(): string {
+    if (!this.isEnabled) {
+      return '';
+    }
     const lines: string[] = [];
     for (const [, metric] of this.metrics.entries()) {
       lines.push(`# HELP ${metric.name} ${metric.help}`);

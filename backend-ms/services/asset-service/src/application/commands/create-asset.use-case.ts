@@ -19,8 +19,15 @@ export class CreateAssetUseCase implements UseCase<CreateAssetInput, AssetDto> {
 
   async execute(input: CreateAssetInput): Promise<Result<AssetDto>> {
     if (input.storagePath) {
-      if (input.storagePath.includes('\0') || input.storagePath.split(/[/\\]/).some(s => s === '..')) {
-        return Result.fail('Invalid storagePath: path traversal or null bytes detected');
+      const lower = input.storagePath.toLowerCase().replace(/\\/g, '/');
+      if (
+        input.storagePath.includes('\0') ||
+        input.storagePath.split(/[/\\]/).some(s => s === '..') ||
+        lower.startsWith('file:') ||
+        lower.includes('://') ||
+        ['/etc', '/var', '/usr', '/bin', '/root', '/dev', '/proc', '/sys', '/tmp'].some(p => lower === p || lower.startsWith(p + '/'))
+      ) {
+        return Result.fail('Invalid storagePath: path traversal, URI scheme, or unauthorized system path detected');
       }
     }
     const cleanStoragePath = path.posix.normalize(input.storagePath.replace(/\\/g, '/'));

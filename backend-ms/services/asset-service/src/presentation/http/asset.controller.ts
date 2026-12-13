@@ -11,16 +11,57 @@ import {
 } from '../../application/commands/backoffice-asset.use-cases.js';
 import { ApiResponse } from '../../shared/presentation/standard-response.js';
 
+const FORBIDDEN_ABSOLUTE_PREFIXES = [
+  '/etc', '/var', '/usr', '/bin', '/sbin', '/root', '/dev',
+  '/proc', '/sys', '/tmp', '/home', '/opt', '/boot', '/lib',
+  'c:', 'd:', '\\windows', '\\system32'
+];
+
 const storagePathSchema = z
   .string()
-  .min(1)
+  .trim()
+  .min(1, 'storagePath is required')
   .refine(val => !val.includes('\0'), {
     message: 'storagePath must not contain null bytes'
+  })
+  .refine(val => !val.toLowerCase().startsWith('file:') && !val.includes('://'), {
+    message: 'storagePath must not contain URI schemes (file:/// or similar)'
+  })
+  .refine(val => {
+    const normalized = val.replace(/\\/g, '/').toLowerCase();
+    return !FORBIDDEN_ABSOLUTE_PREFIXES.some(prefix => normalized === prefix || normalized.startsWith(prefix + '/'));
+  }, {
+    message: 'storagePath must not access absolute system paths (e.g., /etc/passwd)'
   })
   .refine(val => !val.split(/[/\\]/).some(segment => segment === '..'), {
     message: 'storagePath must not contain directory traversal sequences (..)'
   })
   .transform(val => path.posix.normalize(val.replace(/\\/g, '/')));
+
+const mimeTypeSchema = z
+  .string()
+  .trim()
+  .min(1, 'mimeType is required')
+  .refine(val => /^[a-zA-Z0-9][-a-zA-Z0-9.+_]*\/[a-zA-Z0-9][-a-zA-Z0-9.+_]*$/.test(val), {
+    message: 'Invalid MIME type format'
+  })
+  .refine(val => {
+    const lower = val.toLowerCase();
+    const dangerous = [
+      'application/x-msdownload',
+      'application/x-executable',
+      'application/x-dosexec',
+      'application/x-sh',
+      'application/x-bat',
+      'application/x-csh',
+      'application/javascript',
+      'text/javascript',
+      'application/ecmascript'
+    ];
+    return !dangerous.includes(lower);
+  }, {
+    message: 'Executable and script MIME types are forbidden'
+  });
 
 const assetParamSchema = z.object({
   id: z.string().trim().min(1, 'Asset ID is required')
@@ -28,7 +69,7 @@ const assetParamSchema = z.object({
 
 const createAssetSchema = z.object({
   name: z.string().min(1),
-  mimeType: z.string(),
+  mimeType: mimeTypeSchema,
   sizeBytes: z.number().positive(),
   storagePath: storagePathSchema,
   tenantId: z.string().optional()
@@ -36,7 +77,7 @@ const createAssetSchema = z.object({
 
 const updateAssetSchema = z.object({
   name: z.string().min(1).optional(),
-  mimeType: z.string().optional(),
+  mimeType: mimeTypeSchema.optional(),
   sizeBytes: z.number().positive().optional(),
   storagePath: storagePathSchema.optional()
 });
@@ -76,7 +117,7 @@ export class AssetController {
       }
 
       const validated = createAssetSchema.parse(req.body);
-      const tenantId = validated.tenantId || this.getTenantId(req);
+      const tenantId = (req.user?.role === 'ADMIN' && validated.tenantId) ? validated.tenantId : this.getTenantId(req);
       const result = await this.createUseCase.execute({ ...validated, ownerId, tenantId });
 
       ApiResponse.success(res, {

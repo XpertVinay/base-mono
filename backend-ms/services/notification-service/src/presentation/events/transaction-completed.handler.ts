@@ -39,7 +39,8 @@ export class TransactionCompletedNotificationHandler implements IIntegrationEven
       recipient,
       channel: 'EMAIL',
       subject: `Payment Succeeded for ${payload.referenceId}`,
-      body: `Your transaction of ${payload.currency || 'USD'} ${payload.amount} was completed successfully.`
+      body: `Your transaction of ${payload.currency || 'USD'} ${payload.amount} was completed successfully.`,
+      tenantId: event.tenantId || 'default'
     });
   }
 }

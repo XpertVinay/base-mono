@@ -17,6 +17,10 @@ export class Job extends Entity<JobProps> {
     super(props, id);
   }
 
+  public static reconstitute(props: JobProps, id: string): Job {
+    return new Job(props, id);
+  }
+
   public static create(
     props: Omit<JobProps, 'status' | 'createdAt'>,
     id?: string

@@ -5,6 +5,7 @@ import compression from 'compression';
 import { correlationIdMiddleware } from './shared/presentation/request-context.js';
 import { tenantContextMiddleware } from './shared/presentation/tenant.middleware.js';
 import { rateLimiter } from './shared/presentation/rate-limiter.middleware.js';
+import { createServiceMetrics } from './shared/presentation/metrics.middleware.js';
 import { errorHandlerMiddleware, NotFoundError } from './shared/presentation/error-handler.middleware.js';
 
 import { PostgresRoleRepository } from './infrastructure/persistence/postgres-role.repository.js';
@@ -66,6 +67,9 @@ export function createApp(deps: AppDependencies = {}): AppInstance {
   app.use(helmet());
   app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
   app.use(compression());
+  const metrics = createServiceMetrics('rbac-service');
+  app.use(metrics.middleware());
+  app.get('/metrics', metrics.metricsHandler());
   app.use(express.json({ limit: '1mb' }));
   app.use(correlationIdMiddleware);
   app.use(tenantContextMiddleware());

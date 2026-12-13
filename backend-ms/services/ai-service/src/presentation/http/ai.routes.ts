@@ -41,9 +41,9 @@ export function createAiRouter(controller: AiController): Router {
 
   // MCP Tool Discovery, Invocation & Orchestration
   router.get('/tools', requireAuth, controller.listAllTools);
-  router.post('/tools/call', requireAuth, controller.invokeTool);
-  router.post('/providers/:idOrSlug/tools/:toolName/call', requireAuth, controller.invokeProviderTool);
-  router.post('/orchestrate', requireAuth, controller.orchestrate);
+  router.post('/tools/call', requireAuth, requireRole(['ADMIN']), controller.invokeTool);
+  router.post('/providers/:idOrSlug/tools/:toolName/call', requireAuth, requireRole(['ADMIN']), controller.invokeProviderTool);
+  router.post('/orchestrate', requireAuth, requireRole(['ADMIN']), controller.orchestrate);
 
   // Telemetry / Invocation Logs
   router.get('/invocations', requireAuth, requireRole(['ADMIN', 'SUPPORT']), controller.invocations);

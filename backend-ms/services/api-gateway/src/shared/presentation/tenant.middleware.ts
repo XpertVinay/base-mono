@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
 import { MultiTenancyMode, TenantContext } from '../contracts/index.js';
 export type { MultiTenancyConfig } from '../contracts/index.js';
@@ -44,7 +45,12 @@ export function resolveTenantContext(req: Request, overrideMode?: MultiTenancyMo
   }
 
   const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
-  const isTrustedGateway = req.header('x-internal-secret') === internalSecret && req.header('x-tenant-verified') === 'true';
+  const clientSecret = req.header('x-internal-secret');
+  const isTrustedGateway = Boolean(
+    clientSecret &&
+    clientSecret.length === internalSecret.length &&
+    crypto.timingSafeEqual(Buffer.from(clientSecret, 'utf8'), Buffer.from(internalSecret, 'utf8'))
+  ) && req.header('x-tenant-verified') === 'true';
 
   const headerTenantId = req.header(cfg.tenantHeader)?.trim();
   const headerTenantSlug = req.header(cfg.tenantSlugHeader)?.trim();

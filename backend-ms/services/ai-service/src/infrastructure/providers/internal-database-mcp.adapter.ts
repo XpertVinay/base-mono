@@ -8,12 +8,14 @@ import { dbPool } from '../../shared/infrastructure/database/connection-pool.js'
 export function getAllowedInternalSchemas(): string[] {
   const raw =
     process.env.MCP_INTERNAL_DB_ALLOWED_SCHEMAS ||
-    'iam,orders,inventory,transactions,search,notification,asset,audit,app_config,scheduler,ai';
+    'orders,inventory,transactions,search,notification,asset,audit,app_config,scheduler,ai';
   return raw
     .split(',')
     .map(s => s.trim().toLowerCase())
-    .filter(Boolean);
+    .filter(s => Boolean(s) && s !== 'iam');
 }
+
+const SENSITIVE_TABLES_PATTERN = /\b(?:iam\b|users\b|credentials\b|passwords\b|tokens\b|sessions\b|api_keys\b)/i;
 
 export class PostgresInternalDatabaseGateway implements IInternalDatabasePort {
   async listTables(_tenantId: string, schema?: string): Promise<Array<{ schema: string; table: string; type: string }>> {
@@ -65,6 +67,10 @@ export class PostgresInternalDatabaseGateway implements IInternalDatabasePort {
     sql: string,
     params: any[] = []
   ): Promise<{ rows: Record<string, any>[]; rowCount: number; fields: string[]; executedSql: string }> {
+    if (SENSITIVE_TABLES_PATTERN.test(sql)) {
+      throw new Error("Access to 'iam' schema and sensitive credential tables is blocked");
+    }
+
     const allowed = getAllowedInternalSchemas();
     const validation = SqlSafetyValidator.validateReadOnlyQuery(sql, {
       maxLimit: 100,
@@ -150,6 +156,10 @@ export class InternalDatabaseMcpAdapter implements IMcpProviderAdapter {
   }
 
   async callTool(ctx: ProviderExecutionContext, toolName: string, args: Record<string, any>): Promise<McpCallResult> {
+    if (ctx.actorRole && ctx.actorRole !== 'SUPER_ADMIN' && ctx.actorRole !== 'ADMIN') {
+      throw new Error('Access denied: internal-database tools require SUPER_ADMIN or ADMIN role');
+    }
+
     if (toolName === 'list_tables') {
       const tables = await this.dbGateway.listTables(ctx.tenantId, args.schema);
       return {

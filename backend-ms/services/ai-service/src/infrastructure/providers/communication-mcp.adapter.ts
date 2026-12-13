@@ -2,7 +2,7 @@ import { IExternalApiPort, INotificationGatewayPort } from '../../application/po
 import { McpCallResult, McpToolSpec } from '../../application/ports/mcp-client.port.js';
 import { IMcpProviderAdapter, ProviderExecutionContext } from '../../application/ports/provider-adapter.port.js';
 import { McpProvider } from '../../domain/entities/mcp-provider.entity.js';
-import { applyAuthHeaders } from './external-api-mcp.adapter.js';
+import { applyAuthHeaders, validateHostNotPrivateOrLoopback } from './external-api-mcp.adapter.js';
 
 export class CommunicationMcpAdapter implements IMcpProviderAdapter {
   readonly adapterId = 'communication-mcp-adapter';
@@ -24,7 +24,7 @@ export class CommunicationMcpAdapter implements IMcpProviderAdapter {
       return { healthy: true, details: { endpointUrl: ctx.provider.endpointUrl, mode: 'external-comm-api' } };
     }
     try {
-      await this.notificationGateway.list(1);
+      await this.notificationGateway.list(1, ctx.tenantId);
       return { healthy: true, details: { backend: 'notification-service:grpc' } };
     } catch (err: any) {
       return { healthy: false, details: { backend: 'notification-service:grpc', error: err.message } };
@@ -155,7 +155,8 @@ export class CommunicationMcpAdapter implements IMcpProviderAdapter {
         recipient: args.recipient,
         channel: (args.channel || 'EMAIL') as 'EMAIL' | 'SMS' | 'PUSH' | 'WEBHOOK',
         subject: args.subject,
-        body: args.body
+        body: args.body,
+        tenantId: ctx.tenantId
       });
       return {
         isError: false,
@@ -165,7 +166,7 @@ export class CommunicationMcpAdapter implements IMcpProviderAdapter {
     }
 
     if (toolName === 'list_notifications') {
-      const items = await this.notificationGateway.list(args.limit || 20);
+      const items = await this.notificationGateway.list(args.limit || 20, ctx.tenantId);
       return {
         isError: false,
         content: [{ type: 'json', data: items }],
@@ -174,6 +175,8 @@ export class CommunicationMcpAdapter implements IMcpProviderAdapter {
     }
 
     if (toolName === 'dispatch_webhook') {
+      const parsed = new URL(args.url);
+      await validateHostNotPrivateOrLoopback(parsed.hostname);
       const res = await this.apiClient.request({
         url: args.url,
         method: 'POST',
@@ -198,7 +201,8 @@ export class CommunicationMcpAdapter implements IMcpProviderAdapter {
             recipient: target.recipient,
             channel: target.channel,
             subject: args.subject,
-            body: args.body
+            body: args.body,
+            tenantId: ctx.tenantId
           });
           return { target, status: 'SENT', result: res };
         } catch (err: any) {

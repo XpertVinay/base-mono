@@ -168,3 +168,74 @@ test('Transaction Security: Webhook signature verification and spoofing protecti
   assert.strictEqual(capturedResponse.status, true);
   assert.strictEqual(capturedResponse.data.status, 'SUCCESS');
 });
+
+test('Transaction Security (VULN-07): State machine guards against double payment & race conditions', async () => {
+  const repo = new MockTransactionRepository();
+  const completeUseCase = new CompletePaymentUseCase(repo);
+
+  const txn = Transaction.create({
+    tenantId: 'tenant-secure',
+    referenceId: 'order-300',
+    userId: 'user-dave',
+    type: 'PAYMENT',
+    amount: 10000,
+    currency: 'USD',
+    paymentMethod: 'STRIPE'
+  }, 'txn-state-guard');
+  await repo.save(txn);
+
+  // 1. Initial execution transitions PENDING -> SUCCESS
+  const firstResult = await completeUseCase.execute({
+    transactionId: 'txn-state-guard',
+    tenantId: 'tenant-secure',
+    success: true,
+    providerTxnId: 'ch_123'
+  });
+  assert.strictEqual(firstResult.isSuccess, true);
+  assert.strictEqual(firstResult.getValue().status, 'SUCCESS');
+
+  // 2. Duplicate completion attempt must fail due to state machine check
+  const duplicateResult = await completeUseCase.execute({
+    transactionId: 'txn-state-guard',
+    tenantId: 'tenant-secure',
+    success: true,
+    providerTxnId: 'ch_123_duplicate'
+  });
+  assert.strictEqual(duplicateResult.isFailure, true);
+  assert.ok(duplicateResult.getError().includes('already finalized'));
+
+  // 3. Direct domain entity check
+  assert.throws(() => {
+    txn.markSuccess('ch_another');
+  }, /Cannot transition transaction to SUCCESS from SUCCESS/);
+
+  assert.throws(() => {
+    txn.markFailed('failure reason');
+  }, /Cannot transition transaction to FAILED from SUCCESS/);
+});
+
+test('Transaction Security (VULN-09): Hard deletion of completed financial transactions is forbidden', async () => {
+  const repo = new MockTransactionRepository();
+  const { DeleteTransactionUseCase } = await import('../src/application/use-cases/backoffice-transaction.use-cases.js');
+  const deleteUseCase = new DeleteTransactionUseCase(repo);
+
+  const completedTxn = Transaction.create({
+    tenantId: 'tenant-fin',
+    referenceId: 'order-audit-1',
+    userId: 'user-fin',
+    type: 'PAYMENT',
+    amount: 50000,
+    currency: 'USD',
+    paymentMethod: 'ACH'
+  }, 'txn-completed-1');
+  completedTxn.markSuccess('ach_completed');
+  await repo.save(completedTxn);
+
+  // Attempting to delete completed transaction must be rejected
+  const deleteResult = await deleteUseCase.execute({
+    id: 'txn-completed-1',
+    tenantId: 'tenant-fin'
+  });
+  assert.strictEqual(deleteResult.isFailure, true);
+  assert.strictEqual(deleteResult.getError(), 'Cannot delete completed financial transaction');
+});

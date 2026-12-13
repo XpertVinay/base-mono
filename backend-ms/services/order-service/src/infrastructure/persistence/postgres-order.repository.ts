@@ -8,8 +8,7 @@ export class PostgresOrderRepository implements IOrderRepository {
     const orderRes = await dbPool.query(
       `SELECT id, tenant_id, user_id, status, total_amount, currency, created_at, updated_at
        FROM orders.orders
-       WHERE id = $1 AND (tenant_id = $2 OR tenant_id = 'default')
-       ORDER BY CASE WHEN tenant_id = $2 THEN 0 ELSE 1 END
+       WHERE id = $1 AND tenant_id = $2
        LIMIT 1`,
       [id, tid]
     );
@@ -28,7 +27,7 @@ export class PostgresOrderRepository implements IOrderRepository {
     const ordersRes = await dbPool.query(
       `SELECT id, tenant_id, user_id, status, total_amount, currency, created_at, updated_at
        FROM orders.orders
-       WHERE user_id = $1 AND (tenant_id = $2 OR tenant_id = 'default')
+       WHERE user_id = $1 AND tenant_id = $2
        ORDER BY created_at DESC`,
       [userId, tid]
     );
@@ -57,7 +56,7 @@ export class PostgresOrderRepository implements IOrderRepository {
     const limit = Math.max(1, Math.min(100, options.limit || 20));
     const offset = (page - 1) * limit;
 
-    const conditions: string[] = ["(tenant_id = $1 OR tenant_id = 'default')"];
+    const conditions: string[] = ["tenant_id = $1"];
     const params: any[] = [tid];
 
     if (options.status) {
@@ -150,7 +149,7 @@ export class PostgresOrderRepository implements IOrderRepository {
     await dbPool.query(
       `UPDATE orders.orders
        SET status = $2, total_amount = $3, currency = $4, updated_at = $5
-       WHERE id = $1 AND (tenant_id = $6 OR tenant_id = 'default')`,
+       WHERE id = $1 AND tenant_id = $6`,
       [order.id, order.status, order.totalAmount, order.currency, order.updatedAt, order.tenantId]
     );
   }
@@ -158,7 +157,7 @@ export class PostgresOrderRepository implements IOrderRepository {
   async delete(id: string, tenantId?: string): Promise<boolean> {
     const tid = tenantId || 'default';
     const res = await dbPool.query(
-      'DELETE FROM orders.orders WHERE id = $1 AND (tenant_id = $2 OR tenant_id = \'default\')',
+      'DELETE FROM orders.orders WHERE id = $1 AND tenant_id = $2',
       [id, tid]
     );
     return (res.rowCount ?? 0) > 0;

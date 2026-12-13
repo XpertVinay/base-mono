@@ -1,6 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { AuditController } from './audit.controller.js';
-import { requireAuth, requireRole } from '../../shared/presentation/auth.middleware.js';
+import { requireAuth, requireRole, safeCompare } from '../../shared/presentation/auth.middleware.js';
 import { rateLimiter, RateLimitViolationInfo } from '../../shared/presentation/rate-limiter.middleware.js';
 import { RecordAuditLogUseCase } from '../../application/use-cases/audit.use-cases.js';
 import { logger } from '../../shared/infrastructure/logger.js';
@@ -62,11 +62,23 @@ export function createAuditRouter(
     onLimitExceeded: reportDdosAttack
   });
 
+  // Security: Ingestion accepts verified internal backend secret or authenticated user session (SEC-04)
+  const requireAuditIngestAuth = (req: Request, res: Response, next: NextFunction) => {
+    const isProduction = process.env.NODE_ENV === 'production';
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || (isProduction ? '' : 'dev-internal-service-secret-token-32-chars');
+    const providedSecret = req.header('x-internal-secret') || req.header('x-service-key');
+    if (safeCompare(providedSecret, internalSecret)) {
+      return next();
+    }
+    return requireAuth(req, res, next);
+  };
+
   // Security: Audit logs can ONLY be read by authenticated ADMIN/SUPPORT users or internal backend services with shared secret/key
   const requireAuditReadAuth = (req: Request, res: Response, next: NextFunction) => {
-    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+    const isProduction = process.env.NODE_ENV === 'production';
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || (isProduction ? '' : 'dev-internal-service-secret-token-32-chars');
     const providedSecret = req.header('x-internal-secret') || req.header('x-service-key');
-    if (providedSecret && providedSecret === internalSecret) {
+    if (safeCompare(providedSecret, internalSecret)) {
       return next();
     }
     return requireAuth(req, res, () => requireRole(['ADMIN', 'SUPPORT'])(req, res, next));
@@ -74,9 +86,10 @@ export function createAuditRouter(
 
   // Security: Remediation actions strictly require ADMIN role (no bypass via standard user headers)
   const requireRemediationAdmin = (req: Request, res: Response, next: NextFunction) => {
-    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+    const isProduction = process.env.NODE_ENV === 'production';
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || (isProduction ? '' : 'dev-internal-service-secret-token-32-chars');
     const providedSecret = req.header('x-internal-secret');
-    if (providedSecret && providedSecret === internalSecret && req.header('x-user-role') === 'ADMIN') {
+    if (safeCompare(providedSecret, internalSecret) && req.header('x-user-role') === 'ADMIN') {
       return next();
     }
     return requireAuth(req, res, () => requireRole(['ADMIN'])(req, res, next));
@@ -102,8 +115,8 @@ export function createAuditRouter(
     });
   });
 
-  // Ingestion: accepts telemetry logs with DDoS throttling
-  router.post('/logs', auditIngestRateLimiter, controller.record);
+  // Ingestion: accepts telemetry logs with DDoS throttling and authenticated session/internal secret (SEC-04)
+  router.post('/logs', auditIngestRateLimiter, requireAuditIngestAuth, controller.record);
 
   // Read: Protected by authentication & service keys with DDoS rate limiting
   router.get('/logs', auditReadRateLimiter, requireAuditReadAuth, controller.query);

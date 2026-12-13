@@ -13,7 +13,13 @@ import {
   RateLimitViolationInfo
 } from './shared/presentation/rate-limiter.middleware.js';
 import { errorHandlerMiddleware, NotFoundError } from './shared/presentation/error-handler.middleware.js';
+import {
+  parseCookies,
+  csrfProtectionMiddleware,
+  handleCsrfTokenEndpoint
+} from './shared/presentation/csrf.middleware.js';
 import { ApiResponse } from './shared/presentation/standard-response.js';
+import { createServiceMetrics } from './shared/presentation/metrics.middleware.js';
 import { logger } from './shared/infrastructure/logger.js';
 import { swaggerRestDoc } from './docs/swagger-rest.js';
 import { swaggerGrpcDoc } from './docs/swagger-grpc.js';
@@ -29,6 +35,14 @@ import {
 export interface ApiGatewayDependencies {
   grpcTargets?: Partial<Record<ServiceKey, string>>;
   grpcClientManager?: GrpcGatewayClientManager;
+}
+
+function safeCompare(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 const SKIP_FORWARD_REQUEST_HEADERS = new Set([
@@ -70,20 +84,17 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
 
   app.set('trust proxy', 1);
 
-  const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
-
-  // Security: Strip untrusted client headers to prevent identity/tenant spoofing / privilege escalation
+  // Security: Strip untrusted client headers to prevent identity/tenant spoofing / privilege escalation (V1)
   app.use((req: Request, _res: Response, next: NextFunction) => {
     delete req.headers['x-user-id'];
     delete req.headers['x-user-email'];
     delete req.headers['x-user-role'];
-    if (req.headers['x-internal-secret'] !== internalSecret) {
-      delete req.headers['x-internal-secret'];
-    }
+    delete req.headers['x-internal-secret'];
     delete req.headers['x-gateway-signature'];
     delete req.headers['x-tenant-verified'];
     delete req.headers['x-auth-method'];
     delete req.headers['x-federated-provider'];
+    delete req.headers['x-session-id'];
     next();
   });
 
@@ -126,6 +137,7 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
       }
     });
 
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
     void grpcManager
       .dispatch(
         'audit',
@@ -134,7 +146,8 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
           path: '/api/v1/audit/logs',
           headers: {
             'content-type': 'application/json',
-            'x-correlation-id': correlationId
+            'x-correlation-id': correlationId,
+            'x-internal-secret': internalSecret
           },
           body: Buffer.from(payload, 'utf8'),
           clientIp: req.ip || '',
@@ -142,7 +155,8 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
         },
         {
           'x-correlation-id': correlationId,
-          'x-gateway-protocol': 'grpc'
+          'x-gateway-protocol': 'grpc',
+          'x-internal-secret': internalSecret
         }
       )
       .catch((err) => {
@@ -199,9 +213,30 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
   // Centralized JWT Auth, Multi-Tenant & Identity Propagation Middleware
   const authPropagation = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const mtConfig = getMultiTenancyConfig();
+    let token: string | undefined;
+
     const authHeader = req.header('Authorization');
     if (authHeader && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.substring(7);
+      token = authHeader.substring(7);
+      (req as any).isCookieAuthenticated = false;
+      (req as any).authType = 'bearer';
+    } else if (req.headers.cookie) {
+      const cookies = parseCookies(req.headers.cookie);
+      const cookieToken = cookies['auth_token'] || cookies['accessToken'];
+      if (cookieToken) {
+        token = cookieToken;
+        (req as any).isCookieAuthenticated = true;
+        (req as any).authType = 'cookie';
+      } else {
+        (req as any).isCookieAuthenticated = false;
+        (req as any).authType = 'anonymous';
+      }
+    } else {
+      (req as any).isCookieAuthenticated = false;
+      (req as any).authType = 'anonymous';
+    }
+
+    if (token) {
       const requestedTenantId = req.header(mtConfig.tenantHeader)?.trim();
 
       const applyIdentity = (claims: {
@@ -288,28 +323,60 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
       let decoded: any = null;
       try {
         const complete = jwt.decode(token, { complete: true }) as any;
-        const alg = complete?.header?.alg;
+        if (!complete || !complete.header) {
+          throw new Error('Malformed JWT structure');
+        }
+        const alg = complete.header.alg;
+        const expectedAlg = process.env.JWT_ALGORITHM;
 
-        if (alg === 'RS256') {
+        if (expectedAlg === 'RS256') {
+          if (alg !== 'RS256') {
+            throw new Error(`JWT algorithm mismatch: token header '${alg}' does not match pinned 'RS256'`);
+          }
           const pubKey = (process.env.JWT_PUBLIC_KEY || process.env.IAM_JWT_PUBLIC_KEY)?.replace(/\\n/g, '\n');
           if (!pubKey) {
             throw new Error('RS256 public key is not configured');
           }
           decoded = jwt.verify(token, pubKey, { algorithms: ['RS256'] });
-        } else if (alg === 'HS256' || !alg) {
+        } else if (expectedAlg === 'HS256') {
+          if (alg !== 'HS256') {
+            throw new Error(`JWT algorithm mismatch: token header '${alg}' does not match pinned 'HS256'`);
+          }
           const secret = process.env.JWT_SECRET || 'dev-jwt-super-secret-key-for-iam-service-32-chars';
           decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
+        } else if (!expectedAlg) {
+          if (alg === 'RS256') {
+            const pubKey = (process.env.JWT_PUBLIC_KEY || process.env.IAM_JWT_PUBLIC_KEY)?.replace(/\\n/g, '\n');
+            if (!pubKey) {
+              throw new Error('RS256 public key is not configured');
+            }
+            decoded = jwt.verify(token, pubKey, { algorithms: ['RS256'] });
+          } else if (alg === 'HS256') {
+            const secret = process.env.JWT_SECRET || 'dev-jwt-super-secret-key-for-iam-service-32-chars';
+            decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
+          } else {
+            throw new Error(`Unsupported token algorithm: ${alg}`);
+          }
         } else {
-          throw new Error(`Unsupported token algorithm: ${alg}`);
+          throw new Error(`Unsupported token algorithm: ${expectedAlg}`);
         }
-      } catch {
-        // Invalid token - report anomaly to audit monitor and let downstream auth handle
+      } catch (err: any) {
+        // Invalid token - report anomaly to audit monitor and reject immediately (V10)
         reportSecurityEventToAudit(req, {
           action: 'INVALID_JWT_TOKEN_DETECTED',
           severity: 'WARN',
           resource: 'ApiGatewayAuth',
-          details: { reason: 'JWT verification failed' }
+          details: { reason: err?.message || 'JWT verification failed' }
         });
+        res.status(401).json({
+          success: false,
+          status: false,
+          error: {
+            code: 'INVALID_TOKEN',
+            message: 'Provided authentication token is invalid or expired'
+          }
+        });
+        return;
       }
 
       if (decoded) {
@@ -334,7 +401,7 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
           }
 
           const hashedClientFgp = crypto.createHash('sha256').update(clientFgp).digest('hex');
-          if (decoded.fgp !== clientFgp && decoded.fgp !== hashedClientFgp) {
+          if (!safeCompare(decoded.fgp, clientFgp) && !safeCompare(decoded.fgp, hashedClientFgp)) {
             reportSecurityEventToAudit(req, {
               action: 'SESSION_HIJACKING_DETECTED',
               severity: 'CRITICAL',
@@ -368,11 +435,30 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
     next();
   };
 
-  app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
+  const corsOrigin = process.env.CORS_ORIGIN
+    ? (process.env.CORS_ORIGIN.includes(',') ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim()) : process.env.CORS_ORIGIN)
+    : process.env.NODE_ENV === 'production'
+      ? false
+      : '*';
+  app.use(cors({ origin: corsOrigin, credentials: true }));
   app.use(compression());
+
+  const metrics = createServiceMetrics('api-gateway');
+  for (const def of Object.values(GRPC_SERVICE_DEFINITIONS)) {
+    metrics.setGauge(
+      'gateway_grpc_circuit_breaker_state',
+      'API Gateway circuit breaker state (0=CLOSED, 1=HALF_OPEN, 2=OPEN)',
+      0,
+      { target_service: def.serviceName }
+    );
+  }
+  app.use(metrics.middleware());
+  app.get('/metrics', metrics.metricsHandler());
+
   app.use(correlationIdMiddleware);
   app.use(tenantContextMiddleware());
   app.use(authPropagation);
+  app.use(csrfProtectionMiddleware);
   app.use(gatewayRateLimiter);
 
   // Gateway Liveness Check Handler
@@ -461,6 +547,10 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
   app.get('/ready', handleHealth);
   app.get('/live', handleHealth);
   app.get('/health/detailed', handleDetailedHealth);
+
+  // CSRF Token Issuance Endpoints
+  app.get('/api/v1/csrf-token', handleCsrfTokenEndpoint);
+  app.get('/api/csrf-token', handleCsrfTokenEndpoint);
 
   // API Discovery & Metadata Directory Endpoints
   app.get('/api', (req: Request, res: Response) => {
@@ -704,11 +794,6 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
           forwardedHeaders['x-federated-provider'] = req.headers['x-federated-provider'] as string;
         }
         forwardedHeaders['x-internal-secret'] = internalSecret;
-      } else if (req.header('x-internal-secret') === internalSecret) {
-        forwardedHeaders['x-internal-secret'] = internalSecret;
-        forwardedHeaders['x-user-role'] = 'ADMIN';
-        forwardedHeaders['x-user-id'] = 'system-internal';
-        forwardedHeaders['x-tenant-verified'] = 'true';
       }
 
       if (req.headers['x-device-fingerprint']) {
@@ -724,23 +809,46 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
       const grpcMetadata: Record<string, string> = {
         'x-correlation-id': correlationId,
         'x-request-id': correlationId,
-        'x-gateway-protocol': 'grpc'
+        'x-gateway-protocol': 'grpc',
+        'x-internal-secret': internalSecret
       };
       if (resolvedTenantId) grpcMetadata[mtConfig.tenantHeader] = resolvedTenantId;
       if (resolvedTenantSlug) grpcMetadata[mtConfig.tenantSlugHeader] = resolvedTenantSlug;
       if (req.headers['x-user-id']) {
         grpcMetadata['x-user-id'] = req.headers['x-user-id'] as string;
         grpcMetadata['x-user-role'] = (req.headers['x-user-role'] || '') as string;
-        grpcMetadata['x-internal-secret'] = internalSecret;
-      } else if (req.header('x-internal-secret') === internalSecret) {
-        grpcMetadata['x-internal-secret'] = internalSecret;
-        grpcMetadata['x-user-role'] = 'ADMIN';
-        grpcMetadata['x-user-id'] = 'system-internal';
       }
 
       if (req.headers['x-device-fingerprint']) {
         grpcMetadata['x-device-fingerprint'] = req.headers['x-device-fingerprint'] as string;
       }
+
+      const grpcStartNs = process.hrtime.bigint();
+      const recordGrpcTelemetry = (statusCode: number) => {
+        const durationSec = Number(process.hrtime.bigint() - grpcStartNs) / 1e9;
+        const cbStatus = grpcManager.getCircuitBreakerStatus?.(serviceKey)?.status || 'CLOSED';
+        metrics.incCounter(
+          'gateway_grpc_requests_total',
+          'Total downstream gRPC dispatch requests from API Gateway',
+          {
+            target_service: serviceName,
+            status_code: String(statusCode),
+            circuit_breaker: cbStatus
+          }
+        );
+        metrics.observeHistogram(
+          'gateway_grpc_request_duration_seconds',
+          'Duration of downstream gRPC dispatch calls in seconds',
+          durationSec,
+          { target_service: serviceName }
+        );
+        metrics.setGauge(
+          'gateway_grpc_circuit_breaker_state',
+          'API Gateway circuit breaker state (0=CLOSED, 1=HALF_OPEN, 2=OPEN)',
+          cbStatus === 'OPEN' ? 2 : cbStatus === 'HALF_OPEN' ? 1 : 0,
+          { target_service: serviceName }
+        );
+      };
 
       try {
         const upstream = await grpcManager.dispatch(
@@ -756,6 +864,9 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
           grpcMetadata
         );
 
+        const upstreamStatus = upstream.statusCode || 200;
+        recordGrpcTelemetry(upstreamStatus);
+
         for (const [hdrKey, hdrVal] of Object.entries(upstream.headers)) {
           const lower = hdrKey.toLowerCase();
           if (SKIP_FORWARD_RESPONSE_HEADERS.has(lower)) continue;
@@ -763,12 +874,13 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
         }
 
         res.setHeader('x-gateway-upstream', `${serviceName}:grpc`);
-        res.status(upstream.statusCode || 200).send(upstream.body);
+        res.status(upstreamStatus).send(upstream.body);
       } catch (err: any) {
         const isCircuitBreaker = err?.isCircuitBreakerOpen === true;
         const isTimeout = err?.code === grpc.status.DEADLINE_EXCEEDED;
         const statusCode = isCircuitBreaker ? 503 : isTimeout ? 504 : 502;
         const errorCode = isCircuitBreaker ? 'CIRCUIT_BREAKER_OPEN' : isTimeout ? 'GATEWAY_TIMEOUT' : 'BAD_GATEWAY';
+        recordGrpcTelemetry(statusCode);
         const message = isCircuitBreaker
           ? `Downstream gRPC service '${serviceName}' circuit breaker is OPEN due to repeated failures`
           : `Downstream gRPC microservice '${serviceName}' is unavailable or timed out`;
@@ -812,11 +924,6 @@ export function createApp(deps: ApiGatewayDependencies = {}): {
 
   // Back-Office Perimeter Defense-in-Depth Guard (Feature F11)
   const backofficePerimeterGuard = (req: Request, res: Response, next: NextFunction): void => {
-    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
-    if (req.header('x-internal-secret') === internalSecret) {
-      return next();
-    }
-
     const rawRole = req.headers['x-user-role'];
     const role = (Array.isArray(rawRole) ? rawRole[0] : rawRole)?.trim().toUpperCase();
 

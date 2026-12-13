@@ -5,6 +5,7 @@ import compression from 'compression';
 import { correlationIdMiddleware } from './shared/presentation/request-context.js';
 import { tenantContextMiddleware } from './shared/presentation/tenant.middleware.js';
 import { rateLimiter } from './shared/presentation/rate-limiter.middleware.js';
+import { createServiceMetrics } from './shared/presentation/metrics.middleware.js';
 import { errorHandlerMiddleware, NotFoundError } from './shared/presentation/error-handler.middleware.js';
 import { IMcpProviderRepository } from './domain/repositories/mcp-provider-repository.interface.js';
 import { IMcpToolRepository } from './domain/repositories/mcp-tool-repository.interface.js';
@@ -87,6 +88,9 @@ export function createApp(options: CreateAiAppOptions = {}): {
   app.use(helmet());
   app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
   app.use(compression());
+  const metrics = createServiceMetrics('ai-service');
+  app.use(metrics.middleware());
+  app.get('/metrics', metrics.metricsHandler());
   app.use(express.json({ limit: '2mb' }));
   app.use(correlationIdMiddleware);
   app.use(tenantContextMiddleware());

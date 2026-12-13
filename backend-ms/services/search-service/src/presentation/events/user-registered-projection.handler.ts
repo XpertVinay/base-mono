@@ -31,7 +31,8 @@ export class UserRegisteredSearchProjectionHandler implements ISearchProjectionE
       type: 'USER',
       title: payload.name,
       description: `User member: ${payload.email} (${payload.role})`,
-      metadata: { email: payload.email, role: payload.role }
+      metadata: { email: payload.email, role: payload.role },
+      tenantId: event.tenantId || 'default'
     });
   }
 }

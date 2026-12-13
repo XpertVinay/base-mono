@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import * as grpc from '@grpc/grpc-js';
 import * as protoLoader from '@grpc/proto-loader';
 import path from 'path';
@@ -5,11 +6,33 @@ import { fileURLToPath } from 'url';
 import type { Express } from 'express';
 import { IConfigRepository } from '../domain/repositories/config-repository.interface.js';
 import { ConfigSetting } from '../domain/entities/config.entity.js';
+import { CryptoService } from '../shared/infrastructure/crypto.service.js';
 import { logger } from '../shared/infrastructure/logger.js';
 import { invokeExpressApp } from './express-grpc-bridge.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+function safeCompare(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function verifyGrpcAuth(call: any): boolean {
+  const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+  const metadataSecret = call.metadata?.get?.('x-internal-secret')?.[0];
+  if (metadataSecret && safeCompare(metadataSecret, internalSecret)) {
+    return true;
+  }
+  const reqSecret = call.request?.headers?.['x-internal-secret'];
+  if (reqSecret && safeCompare(reqSecret, internalSecret)) {
+    return true;
+  }
+  return false;
+}
 
 export function startConfigGrpcServer(
   repo: IConfigRepository,
@@ -158,15 +181,23 @@ export function startConfigGrpcServer(
     },
 
     SetConfig: async (call: any, callback: any) => {
+      if (!verifyGrpcAuth(call)) {
+        return callback({
+          code: grpc.status.UNAUTHENTICATED,
+          message: 'Unauthenticated gRPC invocation: valid x-internal-secret required'
+        });
+      }
       const requestId = `grpc-config-${Date.now()}`;
       try {
         const { key, value, description, isEncrypted } = call.request;
         const tenantId = call.metadata?.get('x-tenant-id')?.[0]?.toString() || call.request?.tenantId || 'default';
+        const shouldEncrypt = !!isEncrypted;
+        const storedValue = shouldEncrypt ? CryptoService.encrypt(value) : value;
         const setting = ConfigSetting.create(key, {
           tenantId,
-          value,
+          value: storedValue,
           description: description || undefined,
-          isEncrypted: !!isEncrypted
+          isEncrypted: shouldEncrypt
         });
         await repo.save(setting);
         callback(null, {
@@ -187,6 +218,12 @@ export function startConfigGrpcServer(
     },
 
     DeleteConfig: async (call: any, callback: any) => {
+      if (!verifyGrpcAuth(call)) {
+        return callback({
+          code: grpc.status.UNAUTHENTICATED,
+          message: 'Unauthenticated gRPC invocation: valid x-internal-secret required'
+        });
+      }
       const requestId = `grpc-config-${Date.now()}`;
       try {
         const tenantId = call.metadata?.get('x-tenant-id')?.[0]?.toString() || call.request?.tenantId || 'default';

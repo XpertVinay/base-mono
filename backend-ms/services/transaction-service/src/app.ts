@@ -5,6 +5,7 @@ import compression from 'compression';
 import { correlationIdMiddleware } from './shared/presentation/request-context.js';
 import { tenantContextMiddleware } from './shared/presentation/tenant.middleware.js';
 import { rateLimiter } from './shared/presentation/rate-limiter.middleware.js';
+import { createServiceMetrics } from './shared/presentation/metrics.middleware.js';
 import { errorHandlerMiddleware, NotFoundError } from './shared/presentation/error-handler.middleware.js';
 import { PostgresTransactionRepository } from './infrastructure/persistence/postgres-transaction.repository.js';
 import { ITransactionRepository } from './domain/repositories/transaction-repository.interface.js';
@@ -44,6 +45,9 @@ export function createApp(customRepo?: ITransactionRepository): {
   app.use(helmet());
   app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
   app.use(compression());
+  const metrics = createServiceMetrics('transaction-service');
+  app.use(metrics.middleware());
+  app.get('/metrics', metrics.metricsHandler());
   app.use(express.json({ limit: '1mb' }));
   app.use(correlationIdMiddleware);
   app.use(tenantContextMiddleware());

@@ -22,7 +22,11 @@ declare global {
 }
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+  const isProduction = process.env.NODE_ENV === 'production';
+  const defaultInternalSecret = 'dev-internal-service-secret-token-32-chars';
+  const defaultJwtSecret = 'dev-jwt-super-secret-key-for-iam-service-32-chars';
+
+  const internalSecret = process.env.INTERNAL_SERVICE_SECRET || (isProduction ? '' : defaultInternalSecret);
   const providedSecret = req.header('x-internal-secret');
   const mtConfig = getMultiTenancyConfig();
 
@@ -63,7 +67,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   }
 
   const token = authHeader.substring(7);
-  const secret = process.env.JWT_SECRET || 'dev-jwt-super-secret-key-for-iam-service-32-chars';
+  const secret = process.env.JWT_SECRET || (isProduction ? '' : defaultJwtSecret);
 
   try {
     const complete = jwt.decode(token, { complete: true }) as any;

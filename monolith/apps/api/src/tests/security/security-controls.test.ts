@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll } from 'vitest';
-import request from 'supertest';
+import request from './in-process-request.js';
 import { createApp } from '../../app.js';
 import jwt from 'jsonwebtoken';
 import { securityConfig } from '../../config/security.js';

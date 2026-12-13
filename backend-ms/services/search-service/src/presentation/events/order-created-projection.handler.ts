@@ -31,7 +31,8 @@ export class OrderCreatedSearchProjectionHandler implements ISearchProjectionEve
       type: 'ORDER',
       title: `Order #${payload.orderId?.substring(0, 8)}`,
       description: `Order totaling ${payload.currency || 'USD'} ${payload.totalAmount}`,
-      metadata: { userId: payload.userId, totalAmount: payload.totalAmount }
+      metadata: { userId: payload.userId, totalAmount: payload.totalAmount },
+      tenantId: event.tenantId || 'default'
     });
   }
 }

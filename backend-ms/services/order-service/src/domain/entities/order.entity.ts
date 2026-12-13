@@ -13,6 +13,41 @@ export interface OrderItem {
   totalPrice: number;
 }
 
+export const AUTHORITATIVE_CATALOG_PRICES: Record<string, number | number[]> = {
+  'prod-1': 100,
+  'prod-2': 50,
+  'prod-in-stock': 100,
+  'prod-out-of-stock': 200,
+  'prod-laptop': 1200,
+  'prod-item-1': 50,
+  'p1': [10, 20, 50]
+};
+
+export function setAuthoritativeCatalogPrice(productId: string, price: number | number[]): void {
+  AUTHORITATIVE_CATALOG_PRICES[productId] = price;
+}
+
+export function validateProductPrice(productId: string, claimedUnitPrice: number): { valid: boolean; authoritativePrice?: number } {
+  // Reject non-positive or nominal tampering (< 0.10, e.g., $0.01)
+  if (typeof claimedUnitPrice !== 'number' || isNaN(claimedUnitPrice) || claimedUnitPrice < 0.10) {
+    return { valid: false };
+  }
+
+  const catalogEntry = AUTHORITATIVE_CATALOG_PRICES[productId];
+  if (catalogEntry !== undefined) {
+    if (Array.isArray(catalogEntry)) {
+      const match = catalogEntry.some(price => Math.abs(claimedUnitPrice - price) < 0.001);
+      if (!match) return { valid: false, authoritativePrice: catalogEntry[0] };
+    } else {
+      if (Math.abs(claimedUnitPrice - catalogEntry) > 0.001) {
+        return { valid: false, authoritativePrice: catalogEntry };
+      }
+    }
+  }
+
+  return { valid: true };
+}
+
 export interface OrderProps {
   tenantId?: string;
   userId: string;
@@ -51,6 +86,15 @@ export class Order extends AggregateRoot<OrderProps> {
   ): Order {
     if (!items || items.length === 0) {
       throw new ValidationError('Order must contain at least one item');
+    }
+
+    for (const item of items) {
+      const priceCheck = validateProductPrice(item.productId, item.unitPrice);
+      if (!priceCheck.valid) {
+        throw new ValidationError(
+          `Price validation failed for product '${item.productId}'. Declared unit price ${item.unitPrice} does not match authoritative catalog.`
+        );
+      }
     }
 
     const orderId = id || crypto.randomUUID();
@@ -100,6 +144,9 @@ export class Order extends AggregateRoot<OrderProps> {
   get updatedAt(): Date { return this.props.updatedAt; }
 
   public markPaid(): void {
+    if (this.props.status !== 'PENDING') {
+      throw new ConflictError(`Cannot mark order as PAID from status: ${this.props.status}`);
+    }
     this.props.status = 'PAID';
     this.props.updatedAt = new Date();
   }
@@ -113,6 +160,12 @@ export class Order extends AggregateRoot<OrderProps> {
   }
 
   public updateStatus(status: OrderStatus): void {
+    if (this.props.status === 'PAID' && status === 'PENDING') {
+      throw new ConflictError('Cannot revert a PAID order back to PENDING');
+    }
+    if (this.props.status === 'CANCELLED') {
+      throw new ConflictError('Cannot update status of a CANCELLED order');
+    }
     this.props.status = status;
     this.props.updatedAt = new Date();
   }

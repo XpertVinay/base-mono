@@ -8,8 +8,7 @@ export class PostgresNotificationRepository implements INotificationRepository {
     const res = await dbPool.query(
       `SELECT id, tenant_id, recipient, channel, subject, body, status, sent_at, created_at
        FROM notification.notifications
-       WHERE id = $1 AND (tenant_id = $2 OR tenant_id = 'default')
-       ORDER BY CASE WHEN tenant_id = $2 THEN 0 ELSE 1 END
+       WHERE id = $1 AND tenant_id = $2
        LIMIT 1`,
       [id, tid]
     );
@@ -22,7 +21,7 @@ export class PostgresNotificationRepository implements INotificationRepository {
     const res = await dbPool.query(
       `SELECT id, tenant_id, recipient, channel, subject, body, status, sent_at, created_at
        FROM notification.notifications
-       WHERE tenant_id = $1 OR tenant_id = 'default'
+       WHERE tenant_id = $1
        ORDER BY created_at DESC
        LIMIT $2`,
       [tid, limit]
@@ -36,7 +35,7 @@ export class PostgresNotificationRepository implements INotificationRepository {
     const limit = Math.max(1, Math.min(100, options.limit || 20));
     const offset = (page - 1) * limit;
 
-    const conditions: string[] = ["(tenant_id = $1 OR tenant_id = 'default')"];
+    const conditions: string[] = ["tenant_id = $1"];
     const params: any[] = [tid];
 
     if (options.status) {
@@ -102,7 +101,7 @@ export class PostgresNotificationRepository implements INotificationRepository {
     await dbPool.query(
       `UPDATE notification.notifications
        SET recipient = $2, subject = $3, body = $4, status = $5, sent_at = $6
-       WHERE id = $1 AND (tenant_id = $7 OR tenant_id = 'default')`,
+       WHERE id = $1 AND tenant_id = $7`,
       [
         notification.id,
         notification.recipient,
@@ -118,7 +117,7 @@ export class PostgresNotificationRepository implements INotificationRepository {
   async delete(id: string, tenantId?: string): Promise<boolean> {
     const tid = tenantId || 'default';
     const res = await dbPool.query(
-      'DELETE FROM notification.notifications WHERE id = $1 AND (tenant_id = $2 OR tenant_id = \'default\')',
+      'DELETE FROM notification.notifications WHERE id = $1 AND tenant_id = $2',
       [id, tid]
     );
     return (res.rowCount ?? 0) > 0;

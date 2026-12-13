@@ -5,15 +5,16 @@ export interface SendNotificationPayload {
   channel: 'EMAIL' | 'SMS' | 'PUSH' | 'WEBHOOK';
   subject: string;
   body: string;
+  tenantId?: string;
 }
 
 export interface INotificationGatewayPort {
   send(payload: SendNotificationPayload): Promise<NotificationDto>;
-  list(limit?: number): Promise<NotificationDto[]>;
+  list(limit?: number, tenantId?: string): Promise<NotificationDto[]>;
 }
 
 export interface ISearchGatewayPort {
-  search(query: string, type?: string): Promise<SearchResultItemDto[]>;
+  search(query: string, type?: string, tenantId?: string): Promise<SearchResultItemDto[]>;
 }
 
 export interface InternalDbQueryResult {

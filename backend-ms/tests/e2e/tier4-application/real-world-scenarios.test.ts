@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { client, AuthHelper, E2E_CONFIG, assertStandardEnvelope, assertUnauthorized } from '../harness/index.js';
 
 describe('Tier 4: Real-World Enterprise Scenarios (Scenarios 1 - 6)', () => {
+  const platformAdmin = AuthHelper.admin('default');
   const adminAuth = AuthHelper.admin();
   const supportAuth = AuthHelper.backoffice('SUPPORT');
   const userA = AuthHelper.user('usr-alice-1', 'tenant-alpha');
@@ -31,7 +32,7 @@ describe('Tier 4: Real-World Enterprise Scenarios (Scenarios 1 - 6)', () => {
           contactPhone: '+1-555-0199',
           address: { city: 'San Francisco', country: 'USA' }
         },
-        { headers: adminAuth.headers }
+        { headers: platformAdmin.headers }
       );
       assert.ok([200, 201].includes(res.status));
       assertStandardEnvelope(res);
@@ -41,7 +42,7 @@ describe('Tier 4: Real-World Enterprise Scenarios (Scenarios 1 - 6)', () => {
       const res = await client.post(
         '/api/v1/config',
         { key: 'CURRENCY', value: 'USD', description: 'Base accounting currency', tenantId: slug },
-        { headers: adminAuth.headers }
+        { headers: platformAdmin.headers }
       );
       assert.ok([200, 201].includes(res.status));
       assertStandardEnvelope(res);

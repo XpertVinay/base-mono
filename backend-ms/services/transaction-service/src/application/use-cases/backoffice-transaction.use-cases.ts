@@ -208,6 +208,10 @@ export class DeleteTransactionUseCase {
       return Result.fail('Transaction not found');
     }
 
+    if (txn.status === 'SUCCESS') {
+      return Result.fail('Cannot delete completed financial transaction');
+    }
+
     const deleted = await this.repo.delete(dto.id, dto.tenantId);
     if (!deleted) {
       return Result.fail('Failed to delete transaction');

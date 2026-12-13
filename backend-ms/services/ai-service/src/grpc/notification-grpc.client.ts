@@ -34,8 +34,14 @@ export class NotificationGrpcClient implements INotificationGatewayPort {
 
   async send(payload: SendNotificationPayload): Promise<NotificationDto> {
     const deadline = new Date(Date.now() + this.timeoutMs);
+    const metadata = new grpc.Metadata();
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+    metadata.set('x-internal-secret', internalSecret);
+    if (payload.tenantId) {
+      metadata.set('x-tenant-id', payload.tenantId);
+    }
     return new Promise((resolve, reject) => {
-      this.client.SendNotification(payload, { deadline }, (err: grpc.ServiceError | null, response: any) => {
+      this.client.SendNotification(payload, metadata, { deadline }, (err: grpc.ServiceError | null, response: any) => {
         if (err) {
           return reject(new Error(`NotificationService.SendNotification gRPC failed: ${err.details || err.message}`));
         }
@@ -47,10 +53,16 @@ export class NotificationGrpcClient implements INotificationGatewayPort {
     });
   }
 
-  async list(limit: number = 50): Promise<NotificationDto[]> {
+  async list(limit: number = 20, tenantId?: string): Promise<NotificationDto[]> {
     const deadline = new Date(Date.now() + this.timeoutMs);
+    const metadata = new grpc.Metadata();
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+    metadata.set('x-internal-secret', internalSecret);
+    if (tenantId) {
+      metadata.set('x-tenant-id', tenantId);
+    }
     return new Promise((resolve, reject) => {
-      this.client.ListNotifications({ limit }, { deadline }, (err: grpc.ServiceError | null, response: any) => {
+      this.client.ListNotifications({ limit }, metadata, { deadline }, (err: grpc.ServiceError | null, response: any) => {
         if (err) {
           return reject(new Error(`NotificationService.ListNotifications gRPC failed: ${err.details || err.message}`));
         }

@@ -25,7 +25,7 @@ export class CreateOrderUseCase implements UseCase<CreateOrderInput, OrderDto> {
 
       // 1. Pre-check stock
       for (const item of input.items) {
-        const available = await this.inventoryClient.checkStock(item.productId, item.quantity);
+        const available = await this.inventoryClient.checkStock(item.productId, item.quantity, tenantId);
         if (!available) {
           return Result.fail(`Product '${item.productName}' is out of stock`);
         }
@@ -41,7 +41,7 @@ export class CreateOrderUseCase implements UseCase<CreateOrderInput, OrderDto> {
       let failureReason = '';
 
       for (const item of input.items) {
-        const reservedOk = await this.inventoryClient.reserveStock(item.productId, item.quantity, order.id);
+        const reservedOk = await this.inventoryClient.reserveStock(item.productId, item.quantity, order.id, tenantId);
         if (!reservedOk) {
           reservationFailed = true;
           failureReason = `Stock reservation failed for product '${item.productName}'`;
@@ -58,7 +58,7 @@ export class CreateOrderUseCase implements UseCase<CreateOrderInput, OrderDto> {
         // Compensate / release previously reserved stock
         for (const item of reservedItems) {
           try {
-            await this.inventoryClient.releaseStock(item.productId, item.quantity, order.id);
+            await this.inventoryClient.releaseStock(item.productId, item.quantity, order.id, tenantId);
           } catch {
             // Logged inside client
           }
@@ -130,7 +130,7 @@ export class CancelOrderUseCase implements UseCase<{ orderId: string; userId: st
     if (this.inventoryClient) {
       for (const item of order.items) {
         try {
-          await this.inventoryClient.releaseStock(item.productId, item.quantity, order.id);
+          await this.inventoryClient.releaseStock(item.productId, item.quantity, order.id, order.tenantId);
         } catch {
           // Logged inside client
         }

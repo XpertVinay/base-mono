@@ -8,8 +8,7 @@ export class PostgresInventoryRepository implements IInventoryRepository {
     const res = await dbPool.query(
       `SELECT product_id, tenant_id, sku, available_quantity, reserved_quantity, total_quantity, updated_at
        FROM inventory.inventory_items
-       WHERE product_id = $1 AND (tenant_id = $2 OR tenant_id = 'default')
-       ORDER BY CASE WHEN tenant_id = $2 THEN 0 ELSE 1 END
+       WHERE product_id = $1 AND tenant_id = $2
        LIMIT 1`,
       [productId, tid]
     );
@@ -22,8 +21,7 @@ export class PostgresInventoryRepository implements IInventoryRepository {
     const res = await dbPool.query(
       `SELECT product_id, tenant_id, sku, available_quantity, reserved_quantity, total_quantity, updated_at
        FROM inventory.inventory_items
-       WHERE sku = $1 AND (tenant_id = $2 OR tenant_id = 'default')
-       ORDER BY CASE WHEN tenant_id = $2 THEN 0 ELSE 1 END
+       WHERE sku = $1 AND tenant_id = $2
        LIMIT 1`,
       [sku, tid]
     );
@@ -37,7 +35,7 @@ export class PostgresInventoryRepository implements IInventoryRepository {
     const limit = Math.max(1, Math.min(100, options.limit || 20));
     const offset = (page - 1) * limit;
 
-    const conditions: string[] = ["(tenant_id = $1 OR tenant_id = 'default')"];
+    const conditions: string[] = ["tenant_id = $1"];
     const params: any[] = [tid];
 
     if (options.search) {
@@ -82,7 +80,7 @@ export class PostgresInventoryRepository implements IInventoryRepository {
        SET available_quantity = available_quantity - $2,
            reserved_quantity = reserved_quantity + $2,
            updated_at = NOW()
-       WHERE product_id = $1 AND (tenant_id = $3 OR tenant_id = 'default') AND available_quantity >= $2
+       WHERE product_id = $1 AND tenant_id = $3 AND available_quantity >= $2
        RETURNING product_id, tenant_id, sku, available_quantity, reserved_quantity, total_quantity, updated_at`,
       [productId, quantity, tid]
     );
@@ -94,10 +92,10 @@ export class PostgresInventoryRepository implements IInventoryRepository {
     const tid = tenantId || 'default';
     const res = await dbPool.query(
       `UPDATE inventory.inventory_items
-       SET available_quantity = available_quantity + $2,
-           reserved_quantity = GREATEST(0, reserved_quantity - $2),
+       SET available_quantity = available_quantity + LEAST(reserved_quantity, $2),
+           reserved_quantity = reserved_quantity - LEAST(reserved_quantity, $2),
            updated_at = NOW()
-       WHERE product_id = $1 AND (tenant_id = $3 OR tenant_id = 'default')
+       WHERE product_id = $1 AND tenant_id = $3 AND reserved_quantity > 0
        RETURNING product_id, tenant_id, sku, available_quantity, reserved_quantity, total_quantity, updated_at`,
       [productId, quantity, tid]
     );
@@ -110,11 +108,12 @@ export class PostgresInventoryRepository implements IInventoryRepository {
       `INSERT INTO inventory.inventory_items (product_id, tenant_id, sku, available_quantity, reserved_quantity, total_quantity, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT (product_id) DO UPDATE
-       SET tenant_id = EXCLUDED.tenant_id,
-           available_quantity = EXCLUDED.available_quantity,
+       SET available_quantity = EXCLUDED.available_quantity,
            reserved_quantity = EXCLUDED.reserved_quantity,
            total_quantity = EXCLUDED.total_quantity,
-           updated_at = EXCLUDED.updated_at`,
+           updated_at = EXCLUDED.updated_at,
+           sku = EXCLUDED.sku
+       WHERE inventory.inventory_items.tenant_id = EXCLUDED.tenant_id`,
       [
         item.productId,
         item.tenantId,
@@ -130,8 +129,8 @@ export class PostgresInventoryRepository implements IInventoryRepository {
   async update(item: InventoryItem): Promise<void> {
     await dbPool.query(
       `UPDATE inventory.inventory_items
-       SET tenant_id = $2, available_quantity = $3, reserved_quantity = $4, total_quantity = $5, updated_at = $6, sku = $7
-       WHERE product_id = $1`,
+       SET available_quantity = $3, reserved_quantity = $4, total_quantity = $5, updated_at = $6, sku = $7
+       WHERE product_id = $1 AND tenant_id = $2`,
       [
         item.productId,
         item.tenantId,
@@ -147,7 +146,7 @@ export class PostgresInventoryRepository implements IInventoryRepository {
   async delete(productId: string, tenantId?: string): Promise<boolean> {
     const tid = tenantId || 'default';
     const res = await dbPool.query(
-      'DELETE FROM inventory.inventory_items WHERE product_id = $1 AND (tenant_id = $2 OR tenant_id = \'default\')',
+      'DELETE FROM inventory.inventory_items WHERE product_id = $1 AND tenant_id = $2',
       [productId, tid]
     );
     return (res.rowCount ?? 0) > 0;

@@ -22,16 +22,38 @@ const recordSchema = z.object({
   tenantId: z.string().optional()
 });
 
+const SENSITIVE_KEY_PATTERN = /(password|token|secret|authorization|creditcard|cardnumber|cvv|ssn|privatekey|apikey)/i;
+
+export function redactSensitiveData(data: any): any {
+  if (data === null || data === undefined) return data;
+  if (typeof data !== 'object') return data;
+  if (Array.isArray(data)) {
+    return data.map(item => redactSensitiveData(item));
+  }
+  const result: Record<string, any> = {};
+  for (const [key, value] of Object.entries(data)) {
+    if (SENSITIVE_KEY_PATTERN.test(key.replace(/[-_]/g, ''))) {
+      result[key] = '[REDACTED]';
+    } else if (typeof value === 'object' && value !== null) {
+      result[key] = redactSensitiveData(value);
+    } else {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
 export class AuditController {
   constructor(
     private readonly recordUseCase: RecordAuditLogUseCase,
     private readonly queryLogsQuery: QueryAuditLogsQuery,
     private readonly getByIdQuery?: GetAuditLogByIdQuery,
-    private readonly deleteLogUseCase?: DeleteAuditLogUseCase
+    private readonly deleteLogUseCase?: DeleteAuditLogUseCase,
+    private readonly renderPrometheusMetrics?: () => string
   ) {}
 
   private getTenantId(req: Request): string {
-    return req.tenant?.tenantId || req.user?.tenantId || (req.header('x-tenant-id') as string) || 'default';
+    return req.user?.tenantId || req.tenant?.tenantId || (req.header('x-tenant-id') as string) || 'default';
   }
 
   getById = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -67,36 +89,15 @@ export class AuditController {
     }
   };
 
-  deleteLog = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-    try {
-      if (!this.deleteLogUseCase) {
-        ApiResponse.error(res, { req, statusCode: 501, message: 'Delete audit log not implemented' });
-        return;
-      }
-
-      const id = req.params.id as string;
-      const tenantId = this.getTenantId(req);
-
-      const result = await this.deleteLogUseCase.execute({ id, tenantId });
-      if (result.isFailure) {
-        ApiResponse.error(res, {
-          req,
-          statusCode: 404,
-          message: result.getError(),
-          errors: [{ code: 'AUDIT_LOG_PURGE_FAILED', message: result.getError() }]
-        });
-        return;
-      }
-
-      ApiResponse.success(res, {
-        req,
-        statusCode: 200,
-        message: 'Audit log purged successfully',
-        data: result.getValue()
-      });
-    } catch (err) {
-      next(err);
-    }
+  deleteLog = async (req: Request, res: Response): Promise<void> => {
+    // SEC-04: Audit logs are strictly append-only; manual deletion is prohibited
+    void this.deleteLogUseCase;
+    ApiResponse.error(res, {
+      req,
+      statusCode: 405,
+      message: 'Audit logs are strictly immutable and append-only. Manual deletion via REST endpoints is prohibited (SEC-04).',
+      errors: [{ code: 'METHOD_NOT_ALLOWED', message: 'Audit log deletion is prohibited by compliance policy' }]
+    });
   };
 
   record = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -104,10 +105,32 @@ export class AuditController {
       const validated = recordSchema.parse(req.body);
       const correlationId = (req.header('x-correlation-id') || req.context?.correlationId) as string | undefined;
       const ipAddress = (req.ip || 'unknown') as string;
-      const tenantId = validated.tenantId || this.getTenantId(req);
+
+      // SEC-04: Derive actorId, actorEmail, and tenantId from authenticated session credentials
+      const internalSecret = process.env.INTERNAL_SERVICE_SECRET || 'dev-internal-service-secret-token-32-chars';
+      const isInternalService = (req.header('x-internal-secret') === internalSecret) || (req.header('x-service-key') === internalSecret);
+      const isPlatformAdmin = req.user?.role === 'ADMIN' && req.user?.tenantId === 'default';
+
+      const actorId = req.user?.id || (isInternalService ? validated.actorId : undefined);
+      const actorEmail = req.user?.email || (isInternalService ? validated.actorEmail : undefined);
+
+      let tenantId: string;
+      if (req.user?.tenantId) {
+        tenantId = (isPlatformAdmin && validated.tenantId) ? validated.tenantId : req.user.tenantId;
+      } else if (isInternalService) {
+        tenantId = validated.tenantId || (req.header('x-tenant-id') as string) || 'default';
+      } else {
+        tenantId = this.getTenantId(req);
+      }
+
+      // SEC-11: Recursive redaction of sensitive keys before persistence
+      const sanitizedDetails = validated.details ? redactSensitiveData(validated.details) : undefined;
 
       const result = await this.recordUseCase.execute({
         ...validated,
+        actorId,
+        actorEmail,
+        details: sanitizedDetails,
         tenantId,
         correlationId: validated.correlationId || correlationId,
         ipAddress: validated.ipAddress || ipAddress
@@ -168,8 +191,12 @@ export class AuditController {
   };
 
   getMetrics = async (_req: Request, res: Response): Promise<void> => {
-    res.setHeader('Content-Type', 'text/plain; version=0.0.4');
-    res.send(monitoringManager.prometheusAdapter.getMetricsOutput());
+    res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    const output = this.renderPrometheusMetrics
+      ? this.renderPrometheusMetrics()
+      : monitoringManager.prometheusAdapter.getMetricsOutput();
+    res.status(200).send(output);
   };
 
   getMetricsSummary = async (req: Request, res: Response): Promise<void> => {

@@ -20,6 +20,70 @@ interface DiscoveryCacheItem {
 const discoveryCache = new Map<string, DiscoveryCacheItem>();
 const DISCOVERY_TTL_MS = 10 * 60 * 1000;
 
+export function isPrivateOrBlockedHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().trim().replace(/^\[|\]$/g, '');
+  if (host === 'localhost') return true;
+
+  // Check IPv4
+  const ipv4Regex = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+  const match = host.match(ipv4Regex);
+  if (match) {
+    const octets = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])];
+    if (octets.some((o) => o > 255)) return true;
+    // 0.0.0.0/8
+    if (octets[0] === 0) return true;
+    // 127.0.0.0/8 (Loopback)
+    if (octets[0] === 127) return true;
+    // 10.0.0.0/8 (RFC 1918)
+    if (octets[0] === 10) return true;
+    // 172.16.0.0/12 (RFC 1918)
+    if (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) return true;
+    // 192.168.0.0/16 (RFC 1918)
+    if (octets[0] === 192 && octets[1] === 168) return true;
+    // 169.254.0.0/16 (Link-Local / Cloud Instance Metadata e.g. 169.254.169.254)
+    if (octets[0] === 169 && octets[1] === 254) return true;
+    // 100.64.0.0/10 (Carrier Grade NAT)
+    if (octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127) return true;
+    return false;
+  }
+
+  // Check IPv6
+  if (host === '::1' || host === '::' || host === '0:0:0:0:0:0:0:1' || host === '0:0:0:0:0:0:0:0') {
+    return true;
+  }
+  if (host.startsWith('::ffff:') || host.startsWith('0:0:0:0:0:ffff:')) {
+    const ipv4Part = host.split(':').pop();
+    if (ipv4Part && isPrivateOrBlockedHost(ipv4Part)) return true;
+  }
+  if (host.startsWith('fe80:') || host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) {
+    return true;
+  }
+  if (host.startsWith('fc') || host.startsWith('fd')) {
+    return true;
+  }
+
+  return false;
+}
+
+export function validateSafeUrl(urlString: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlString);
+  } catch {
+    throw new Error(`Invalid URL format: ${urlString}`);
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Invalid protocol '${parsed.protocol}'. Only http and https are allowed.`);
+  }
+
+  if (isPrivateOrBlockedHost(parsed.hostname)) {
+    throw new Error(`SSRF security violation: access to private/loopback/link-local host '${parsed.hostname}' is prohibited`);
+  }
+
+  return parsed;
+}
+
 export function parseEmailVerifiedClaim(raw: unknown, defaultWhenMissing = false): boolean {
   if (raw === undefined || raw === null) {
     return defaultWhenMissing;
@@ -35,6 +99,7 @@ export class GenericOidcAdapter implements IOidcProviderAdapter {
   readonly providerType: OidcProviderType = 'GENERIC_OIDC';
 
   async discover(issuerUrl: string): Promise<OidcDiscoveryMetadata> {
+    validateSafeUrl(issuerUrl);
     const normalized = issuerUrl.replace(/\/+$/, '');
     const cached = discoveryCache.get(normalized);
     if (cached && Date.now() - cached.fetchedAt < DISCOVERY_TTL_MS) {
@@ -42,6 +107,7 @@ export class GenericOidcAdapter implements IOidcProviderAdapter {
     }
 
     const wellKnownUrl = `${normalized}/.well-known/openid-configuration`;
+    validateSafeUrl(wellKnownUrl);
     const res = await fetch(wellKnownUrl, {
       headers: { Accept: 'application/json' },
       signal: AbortSignal.timeout(10000)
@@ -154,6 +220,7 @@ export class GenericOidcAdapter implements IOidcProviderAdapter {
       form.set('code_verifier', params.codeVerifier);
     }
 
+    validateSafeUrl(endpoints.tokenEndpoint);
     const res = await fetch(endpoints.tokenEndpoint, {
       method: 'POST',
       headers: {
@@ -187,6 +254,7 @@ export class GenericOidcAdapter implements IOidcProviderAdapter {
   }
 
   protected async fetchUserInfo(userinfoEndpoint: string, accessToken: string): Promise<Record<string, any>> {
+    validateSafeUrl(userinfoEndpoint);
     const res = await fetch(userinfoEndpoint, {
       headers: {
         Authorization: `Bearer ${accessToken}`,

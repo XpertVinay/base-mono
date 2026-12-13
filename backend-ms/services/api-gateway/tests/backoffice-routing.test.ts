@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { Duplex } from 'node:stream';
 import jwt from 'jsonwebtoken';
 import type { Express } from 'express';
@@ -85,37 +86,46 @@ function invokeGateway(
 }
 
 test('Feature F11 & F14: API Gateway Dual-Plane Back-Office Routing & Perimeter Guard', async (t) => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+  });
+  process.env.JWT_PUBLIC_KEY = publicKey;
+  process.env.JWT_PRIVATE_KEY = privateKey;
+  process.env.JWT_ALGORITHM = 'RS256';
+
   const jwtSecret = 'dev-jwt-super-secret-key-for-iam-service-32-chars';
   const internalSecret = 'dev-internal-service-secret-token-32-chars';
 
   const userToken = jwt.sign(
     { sub: 'usr-1', email: 'user@example.com', role: 'USER', tenantId: 'default' },
-    jwtSecret,
-    { expiresIn: '1h' }
+    privateKey,
+    { algorithm: 'RS256', expiresIn: '1h' }
   );
 
   const adminToken = jwt.sign(
     { sub: 'adm-1', email: 'admin@example.com', role: 'ADMIN', tenantId: 'default' },
-    jwtSecret,
-    { expiresIn: '1h' }
+    privateKey,
+    { algorithm: 'RS256', expiresIn: '1h' }
   );
 
   const superAdminToken = jwt.sign(
     { sub: 'sadm-1', email: 'super@example.com', role: 'SUPER_ADMIN', tenantId: 'default' },
-    jwtSecret,
-    { expiresIn: '1h' }
+    privateKey,
+    { algorithm: 'RS256', expiresIn: '1h' }
   );
 
   const supportToken = jwt.sign(
     { sub: 'sup-1', email: 'support@example.com', role: 'SUPPORT', tenantId: 'default' },
-    jwtSecret,
-    { expiresIn: '1h' }
+    privateKey,
+    { algorithm: 'RS256', expiresIn: '1h' }
   );
 
   const orgAdminToken = jwt.sign(
     { sub: 'orgadm-1', email: 'orgadmin@example.com', role: 'ORGANIZATION_ADMIN', tenantId: 'default' },
-    jwtSecret,
-    { expiresIn: '1h' }
+    privateKey,
+    { algorithm: 'RS256', expiresIn: '1h' }
   );
 
   const dispatchedRequests: Array<{ serviceKey: ServiceKey; path: string; metadata: Record<string, string> }> = [];
@@ -227,14 +237,53 @@ test('Feature F11 & F14: API Gateway Dual-Plane Back-Office Routing & Perimeter 
     assert.equal(dispatchedRequests[0].serviceKey, 'orders');
   });
 
-  await t.test('8. Perimeter Guard (F11): Bypasses auth check with valid x-internal-secret', async () => {
+  await t.test('8. Perimeter Guard (F11): Rejects external requests with x-internal-secret (header stripped at ingress, V1)', async () => {
     dispatchedRequests.length = 0;
     const res = await invokeGateway(app, 'GET', '/api/v1/backoffice/orders', {
       headers: { 'x-internal-secret': internalSecret }
     });
-    assert.equal(res.status, 200);
-    assert.equal(dispatchedRequests.length, 1);
-    assert.equal(dispatchedRequests[0].serviceKey, 'orders');
+    assert.equal(res.status, 401);
+    assert.equal(dispatchedRequests.length, 0);
+  });
+
+  await t.test('8b. Security (V1): Strips injected synthetic ADMIN identity headers from untrusted external request', async () => {
+    dispatchedRequests.length = 0;
+    const res = await invokeGateway(app, 'GET', '/api/v1/backoffice/orders', {
+      headers: {
+        'x-user-id': 'attacker',
+        'x-user-role': 'ADMIN',
+        'x-internal-secret': internalSecret,
+        'x-tenant-verified': 'true'
+      }
+    });
+    assert.equal(res.status, 401);
+    assert.equal(dispatchedRequests.length, 0);
+  });
+
+  await t.test('8c. Security (V7): Rejects forged HS256 token signed with default HMAC secret when RS256 is pinned', async () => {
+    const forgedToken = jwt.sign(
+      { sub: 'attacker-1', email: 'attacker@evil.com', role: 'ADMIN', tenantId: 'default' },
+      jwtSecret,
+      { algorithm: 'HS256', expiresIn: '1h' }
+    );
+    dispatchedRequests.length = 0;
+    const res = await invokeGateway(app, 'GET', '/api/v1/backoffice/orders', {
+      headers: { authorization: `Bearer ${forgedToken}` }
+    });
+    assert.equal(res.status, 401);
+    assert.equal(res.json?.error?.code, 'INVALID_TOKEN');
+    // Ensure request was blocked from reaching orders service (only audit dispatch allowed)
+    assert.equal(dispatchedRequests.filter(r => r.serviceKey === 'orders').length, 0);
+  });
+
+  await t.test('8d. Security (V10): Rejects malformed/tampered Bearer token with 401 INVALID_TOKEN', async () => {
+    dispatchedRequests.length = 0;
+    const res = await invokeGateway(app, 'GET', '/api/v1/backoffice/orders', {
+      headers: { authorization: 'Bearer invalid.tampered.token' }
+    });
+    assert.equal(res.status, 401);
+    assert.equal(res.json?.error?.code, 'INVALID_TOKEN');
+    assert.equal(dispatchedRequests.filter(r => r.serviceKey === 'orders').length, 0);
   });
 
   await t.test('9. Back-Office Discovery: GET /api/v1/backoffice returns 200 directory for authenticated admin', async () => {

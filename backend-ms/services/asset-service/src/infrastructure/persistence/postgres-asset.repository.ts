@@ -8,8 +8,7 @@ export class PostgresAssetRepository implements IAssetRepository {
     const res = await dbPool.query(
       `SELECT id, tenant_id, name, mime_type, size_bytes, storage_path, owner_id, created_at, updated_at
        FROM asset.assets
-       WHERE id = $1 AND (tenant_id = $2 OR tenant_id = 'default')
-       ORDER BY CASE WHEN tenant_id = $2 THEN 0 ELSE 1 END
+       WHERE id = $1 AND tenant_id = $2
        LIMIT 1`,
       [id, tid]
     );
@@ -35,7 +34,7 @@ export class PostgresAssetRepository implements IAssetRepository {
     const res = await dbPool.query(
       `SELECT id, tenant_id, name, mime_type, size_bytes, storage_path, owner_id, created_at, updated_at
        FROM asset.assets
-       WHERE owner_id = $1 AND (tenant_id = $2 OR tenant_id = 'default')
+       WHERE owner_id = $1 AND tenant_id = $2
        ORDER BY created_at DESC`,
       [ownerId, tid]
     );
@@ -62,7 +61,7 @@ export class PostgresAssetRepository implements IAssetRepository {
     const limit = Math.max(1, Math.min(100, options.limit || 20));
     const offset = (page - 1) * limit;
 
-    const conditions: string[] = ["(tenant_id = $1 OR tenant_id = 'default')"];
+    const conditions: string[] = ["tenant_id = $1"];
     const params: any[] = [tid];
 
     if (options.ownerId) {
@@ -138,7 +137,7 @@ export class PostgresAssetRepository implements IAssetRepository {
     await dbPool.query(
       `UPDATE asset.assets
        SET name = $1, mime_type = $2, size_bytes = $3, storage_path = $4, updated_at = $5
-       WHERE id = $6 AND (tenant_id = $7 OR tenant_id = 'default')`,
+       WHERE id = $6 AND tenant_id = $7`,
       [
         asset.name,
         asset.mimeType,
@@ -154,7 +153,7 @@ export class PostgresAssetRepository implements IAssetRepository {
   async delete(id: string, tenantId?: string): Promise<boolean> {
     const tid = tenantId || 'default';
     const res = await dbPool.query(
-      'DELETE FROM asset.assets WHERE id = $1 AND (tenant_id = $2 OR tenant_id = \'default\')',
+      'DELETE FROM asset.assets WHERE id = $1 AND tenant_id = $2',
       [id, tid]
     );
     return (res.rowCount ?? 0) > 0;

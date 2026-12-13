@@ -5,6 +5,7 @@ import compression from 'compression';
 import { correlationIdMiddleware } from './shared/presentation/request-context.js';
 import { tenantContextMiddleware } from './shared/presentation/tenant.middleware.js';
 import { rateLimiter } from './shared/presentation/rate-limiter.middleware.js';
+import { createServiceMetrics } from './shared/presentation/metrics.middleware.js';
 import { errorHandlerMiddleware, NotFoundError } from './shared/presentation/error-handler.middleware.js';
 import { PostgresConfigRepository } from './infrastructure/persistence/postgres-config.repository.js';
 import { CachedConfigRepository } from './infrastructure/persistence/cached-config.repository.js';
@@ -23,8 +24,11 @@ export function createApp(customRepo?: IConfigRepository): { app: Express; repo:
 
   app.set('trust proxy', 1);
   app.use(helmet());
-  app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
+  app.use(cors({ origin: process.env.CORS_ORIGIN || (process.env.NODE_ENV === 'production' ? false : '*') }));
   app.use(compression());
+  const metrics = createServiceMetrics('config-service');
+  app.use(metrics.middleware());
+  app.get('/metrics', metrics.metricsHandler());
   app.use(express.json({ limit: '1mb' }));
   app.use(correlationIdMiddleware);
   app.use(tenantContextMiddleware());
