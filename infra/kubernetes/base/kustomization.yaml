@@ -1,9 +1,30 @@
 # ==============================================================================
-# KUBERNETES BASE: KUSTOMIZATION
+# KUBERNETES BASE: ENTERPRISE MULTI-TENANT MICROSERVICES HUB
 # ==============================================================================
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 resources:
-  - deployment.yaml
-  - service.yaml
+  - service-accounts.yaml
+  - platform/postgres.yaml
+  - platform/pgbouncer.yaml
+  - platform/redis.yaml
+  - platform/rabbitmq.yaml
+  - platform/otel-collector.yaml
+  - platform/migration-job.yaml
+  - services/api-gateway.yaml
+  - services/iam-service.yaml
+  - services/asset-service.yaml
+  - services/config-service.yaml
+  - services/notification-service.yaml
+  - services/scheduler-service.yaml
+  - services/order-service.yaml
+  - services/transaction-service.yaml
+  - services/search-service.yaml
+  - services/inventory-service.yaml
+  - services/ai-service.yaml
+  - services/audit-service.yaml
+  - services/organization-service.yaml
+  - services/rbac-service.yaml
+  - ingress.yaml
+  - network-policies.yaml

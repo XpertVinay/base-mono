@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ms-platform-config
+  namespace: local
+data:
+  ENVIRONMENT: "local"
+  NODE_ENV: "development"
+  LOG_LEVEL: "debug"
+  DB_HOST: "pgbouncer"
+  DB_PORT: "6432"
+  DB_NAME: "microservices_db"
+  REDIS_HOST: "redis"
+  REDIS_PORT: "6379"
+  MULTI_TENANCY_ENABLED: "true"
+  MULTI_TENANCY_MODE: "strict"
+  REQUIRE_GATEWAY_HMAC: "true"
+  GATEWAY_SIGNATURE_MAX_AGE_MS: "30000"
+  JWT_ALGORITHM: "RS256"
+  JWT_KEY_ID: "key-rs256-1"
+  IAM_JWKS_URL: "http://iam-service:4001/.well-known/jwks.json"
+  CORS_ORIGIN: "http://localhost:3000,http://localhost:5174"
+  OTEL_ENABLED: "true"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
+  READINESS_CHECK_DEPS: "true"

@@ -1,0 +1,70 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-migrator
+  labels:
+    app.kubernetes.io/name: db-migrator
+    app.kubernetes.io/part-of: enterprise-ms
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: db-migrator
+        app.kubernetes.io/part-of: enterprise-ms
+    spec:
+      serviceAccountName: db-migrator
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: db-migrator
+          image: ghcr.io/enterprise-ms/db-migrator:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: HOME
+              value: "/tmp"
+            - name: DB_HOST
+              value: postgres
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: ms-platform-config
+                  key: DB_NAME
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: ms-platform-secrets
+                  key: DB_SUPERUSER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ms-platform-secrets
+                  key: DB_SUPERUSER_PASSWORD
+            - name: SVC_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ms-platform-secrets
+                  key: SVC_DB_PASSWORD
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: tmp
+          emptyDir: {}

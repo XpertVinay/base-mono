@@ -1,0 +1,202 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-gateway
+  labels:
+    app.kubernetes.io/name: api-gateway
+    app.kubernetes.io/component: edge-gateway
+    app.kubernetes.io/part-of: enterprise-ms
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 4000
+      targetPort: http
+      protocol: TCP
+  selector:
+    app.kubernetes.io/name: api-gateway
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-gateway
+  labels:
+    app.kubernetes.io/name: api-gateway
+    app.kubernetes.io/component: edge-gateway
+    app.kubernetes.io/part-of: enterprise-ms
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: api-gateway
+        app.kubernetes.io/component: edge-gateway
+        app.kubernetes.io/part-of: enterprise-ms
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "4000"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: api-gateway
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: api-gateway
+      containers:
+        - name: api-gateway
+          image: ghcr.io/enterprise-ms/api-gateway:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 4000
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: ms-platform-config
+            - secretRef:
+                name: ms-platform-secrets
+          env:
+            - name: SERVICE_NAME
+              value: "api-gateway"
+            - name: PORT
+              value: "4000"
+            - name: GATEWAY_UPSTREAM_TRANSPORT
+              value: "http2"
+            - name: IAM_SERVICE_URL
+              value: "http://iam-service:4001"
+            - name: IAM_GRPC_URL
+              value: "iam-service:50051"
+            - name: ASSET_SERVICE_URL
+              value: "http://asset-service:4002"
+            - name: ASSET_GRPC_URL
+              value: "asset-service:50052"
+            - name: CONFIG_SERVICE_URL
+              value: "http://config-service:4003"
+            - name: CONFIG_GRPC_URL
+              value: "config-service:50053"
+            - name: NOTIFICATION_SERVICE_URL
+              value: "http://notification-service:4004"
+            - name: NOTIFICATION_GRPC_URL
+              value: "notification-service:50054"
+            - name: SCHEDULER_SERVICE_URL
+              value: "http://scheduler-service:4005"
+            - name: SCHEDULER_GRPC_URL
+              value: "scheduler-service:50055"
+            - name: ORDER_SERVICE_URL
+              value: "http://order-service:4006"
+            - name: ORDER_GRPC_URL
+              value: "order-service:50056"
+            - name: TRANSACTION_SERVICE_URL
+              value: "http://transaction-service:4007"
+            - name: TRANSACTION_GRPC_URL
+              value: "transaction-service:50057"
+            - name: SEARCH_SERVICE_URL
+              value: "http://search-service:4008"
+            - name: SEARCH_GRPC_URL
+              value: "search-service:50058"
+            - name: INVENTORY_SERVICE_URL
+              value: "http://inventory-service:4009"
+            - name: INVENTORY_GRPC_URL
+              value: "inventory-service:50059"
+            - name: AI_SERVICE_URL
+              value: "http://ai-service:4010"
+            - name: AI_GRPC_URL
+              value: "ai-service:50060"
+            - name: AUDIT_SERVICE_URL
+              value: "http://audit-service:4011"
+            - name: AUDIT_GRPC_URL
+              value: "audit-service:50061"
+            - name: ORGANIZATION_SERVICE_URL
+              value: "http://organization-service:4012"
+            - name: ORGANIZATION_GRPC_URL
+              value: "organization-service:50062"
+            - name: RBAC_SERVICE_URL
+              value: "http://rbac-service:4013"
+            - name: RBAC_GRPC_URL
+              value: "rbac-service:50063"
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api-gateway-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api-gateway
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api-gateway-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api-gateway

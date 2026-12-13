@@ -1,0 +1,101 @@
+# ==============================================================================
+# Istio L7 / mTLS Authorization Policies (Zero-Trust SPIFFE Workload Identity)
+# ==============================================================================
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: postgres-only-pgbouncer-and-migrator
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "*/sa/pgbouncer"
+              - "*/sa/db-migrator"
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: domain-services-allow-gateway-and-authorized-grpc
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: domain-service
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "*/sa/api-gateway"
+    - to:
+        - operation:
+            paths: ["/health*", "/ready", "/live", "/metrics", "/.well-known/*"]
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: inventory-allow-order-service
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: inventory-service
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "*/sa/api-gateway"
+              - "*/sa/order-service"
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: config-allow-transaction-service
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: config-service
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "*/sa/api-gateway"
+              - "*/sa/transaction-service"
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: notification-and-search-allow-ai-service
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: notification-service
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "*/sa/api-gateway"
+              - "*/sa/ai-service"
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: search-allow-ai-service
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: search-service
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "*/sa/api-gateway"
+              - "*/sa/ai-service"

@@ -1,0 +1,179 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: iam-service
+  labels:
+    app.kubernetes.io/name: iam-service
+    app.kubernetes.io/component: domain-service
+    app.kubernetes.io/part-of: enterprise-ms
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 4001
+      targetPort: http
+      protocol: TCP
+    - name: grpc
+      port: 50051
+      targetPort: grpc
+      protocol: TCP
+      appProtocol: grpc
+  selector:
+    app.kubernetes.io/name: iam-service
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: iam-service
+  labels:
+    app.kubernetes.io/name: iam-service
+    app.kubernetes.io/component: domain-service
+    app.kubernetes.io/part-of: enterprise-ms
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: iam-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: iam-service
+        app.kubernetes.io/component: domain-service
+        app.kubernetes.io/part-of: enterprise-ms
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "4001"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: iam-service
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: iam-service
+      containers:
+        - name: iam-service
+          image: ghcr.io/enterprise-ms/iam-service:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 4001
+              protocol: TCP
+            - name: grpc
+              containerPort: 50051
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: ms-platform-config
+            - secretRef:
+                name: ms-platform-secrets
+          env:
+            - name: SERVICE_NAME
+              value: "iam-service"
+            - name: PORT
+              value: "4001"
+            - name: GRPC_PORT
+              value: "50051"
+            - name: DB_USER
+              value: "svc_iam"
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ms-platform-secrets
+                  key: SVC_DB_PASSWORD
+            - name: AUTO_MIGRATE
+              value: "false"
+            - name: OUTBOX_RELAY_ENABLED
+              value: "true"
+            - name: JWT_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ms-platform-secrets
+                  key: JWT_PRIVATE_KEY
+            - name: OIDC_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ms-platform-secrets
+                  key: OIDC_ENCRYPTION_KEY
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: iam-service-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: iam-service
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: iam-service-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: iam-service
